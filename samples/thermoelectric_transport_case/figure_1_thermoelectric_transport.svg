@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="380" viewBox="0 0 920 380">
+  <rect x="0" y="0" width="920" height="380" fill="#ffffff"/>
+  <!-- Panel (a): Semi-log Electrical Conductivity vs Temperature -->
+  <text x="80" y="34" font-family="Arial" font-size="14" font-weight="bold" fill="#111111">(a) Electrical Conductivity (log10)</text>
+  <rect x="80" y="60" width="320" height="240" fill="none" stroke="#111111" stroke-width="1.5"/>
+  <!-- Y ticks (log10: 10, 100, 1000, 10000 S/cm) -->
+  <text x="54" y="304" font-family="Arial" font-size="11" fill="#111111">10</text>
+  <text x="48" y="224" font-family="Arial" font-size="11" fill="#111111">100</text>
+  <text x="42" y="144" font-family="Arial" font-size="11" fill="#111111">1000</text>
+  <text x="36" y="64" font-family="Arial" font-size="11" fill="#111111">10000</text>
+  <text x="14" y="190" font-family="Arial" font-size="12" fill="#111111">Sigma (S/cm)</text>
+  <!-- X ticks (linear: 300, 400, 450, 500, 550 K) -->
+  <text x="72" y="320" font-family="Arial" font-size="11" fill="#111111">300</text>
+  <text x="200" y="320" font-family="Arial" font-size="11" fill="#111111">400</text>
+  <text x="264" y="320" font-family="Arial" font-size="11" fill="#111111">450</text>
+  <text x="328" y="320" font-family="Arial" font-size="11" fill="#111111">500</text>
+  <text x="390" y="320" font-family="Arial" font-size="11" fill="#111111">550</text>
+  <text x="195" y="346" font-family="Arial" font-size="12" fill="#111111">Temperature (K)</text>
+  <!-- Panel (a) series curves -->
+  <polyline data-series="BST-Ag2Se (a)" fill="none" stroke="#1D4ED8" stroke-width="2.2" points="80,140 208,160 272,170 400,180"/>
+  <polyline data-series="Pristine-BST (a)" fill="none" stroke="#C2410C" stroke-width="2.2" points="80,160 208,190 272,200 400,220"/>
+  <!-- Error bars on Panel (a) at 450 K -->
+  <line x1="272" y1="163" x2="272" y2="177" stroke="#1D4ED8" stroke-width="1.2"/>
+  <line x1="272" y1="193" x2="272" y2="207" stroke="#C2410C" stroke-width="1.2"/>
+  <!-- Legend (a) -->
+  <text x="255" y="84" font-family="Arial" font-size="11" fill="#1D4ED8">BST-Ag2Se (#1D4ED8)</text>
+  <text x="255" y="102" font-family="Arial" font-size="11" fill="#C2410C">Pristine-BST (#C2410C)</text>
+
+  <!-- Panel (b): Linear Seebeck Coefficient vs Temperature -->
+  <text x="520" y="34" font-family="Arial" font-size="14" font-weight="bold" fill="#111111">(b) Seebeck Coefficient (linear)</text>
+  <rect x="520" y="60" width="320" height="240" fill="none" stroke="#111111" stroke-width="1.5"/>
+  <!-- Y ticks (linear: 120, 160, 200, 240 uV/K) -->
+  <text x="488" y="304" font-family="Arial" font-size="11" fill="#111111">120</text>
+  <text x="488" y="224" font-family="Arial" font-size="11" fill="#111111">160</text>
+  <text x="488" y="144" font-family="Arial" font-size="11" fill="#111111">200</text>
+  <text x="488" y="64" font-family="Arial" font-size="11" fill="#111111">240</text>
+  <text x="454" y="190" font-family="Arial" font-size="12" fill="#111111">Seebeck (uV/K)</text>
+  <!-- X ticks (linear: 300, 400, 450, 500, 550 K) -->
+  <text x="512" y="320" font-family="Arial" font-size="11" fill="#111111">300</text>
+  <text x="640" y="320" font-family="Arial" font-size="11" fill="#111111">400</text>
+  <text x="704" y="320" font-family="Arial" font-size="11" fill="#111111">450</text>
+  <text x="768" y="320" font-family="Arial" font-size="11" fill="#111111">500</text>
+  <text x="830" y="320" font-family="Arial" font-size="11" fill="#111111">550</text>
+  <text x="635" y="346" font-family="Arial" font-size="12" fill="#111111">Temperature (K)</text>
+  <!-- Panel (b) series curves -->
+  <polyline data-series="BST-Ag2Se (b)" fill="none" stroke="#1D4ED8" stroke-width="2.2" points="520,188 648,112 712,84 840,128"/>
+  <polyline data-series="Pristine-BST (b)" fill="none" stroke="#C2410C" stroke-width="2.2" points="520,228 648,164 712,148 840,196"/>
+  <!-- Error bars on Panel (b) at 450 K -->
+  <line x1="712" y1="76" x2="712" y2="92" stroke="#1D4ED8" stroke-width="1.2"/>
+  <line x1="712" y1="140" x2="712" y2="156" stroke="#C2410C" stroke-width="1.2"/>
+  <!-- Legend (b) -->
+  <text x="695" y="266" font-family="Arial" font-size="11" fill="#1D4ED8">BST-Ag2Se (#1D4ED8)</text>
+  <text x="695" y="284" font-family="Arial" font-size="11" fill="#C2410C">Pristine-BST (#C2410C)</text>
+</svg>

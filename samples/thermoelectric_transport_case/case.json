@@ -1,0 +1,14 @@
+{
+  "case_id": "sample-thermoelectric-transport-01",
+  "topic_title": "科研图表解析与定量交叉核验（热电输运示例用例）",
+  "task_instruction": "解析实供双子图矢量图 figure_1_thermoelectric_transport.svg（子图 a 半对数电导率曲线、子图 b 线性塞贝克系数曲线）与全部原始数据表（table_1_zt_metrics.csv 及文稿内 Table 2），完成坐标轴线性/对数标定、图-表-正文跨单位与数值冲突核验、误差棒口径声明，并按真实素材口径将未提供像素图像的 Figure 2 诚实列为缺口。",
+  "output_contract": {
+    "case_id": "exact match to input case_id",
+    "status": "answered|partial|insufficient_evidence|input_error",
+    "result": "structured figure metrology, axis calibration, and table synthesis",
+    "claims": "list of grounded claims with verbatim text/table quotes and epistemic_level",
+    "evidence": "list of verified verbatim anchors and figure locators",
+    "uncertainties": "explicit list of missing-pixel figure gaps, unspecified error bars, and source conflicts"
+  },
+  "is_synthetic_sample": true
+}

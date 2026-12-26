@@ -1,0 +1,5 @@
+Sample,Temperature_K,Conductivity_S_cm,Seebeck_uV_K,zT
+BST-Ag2Se,300,1000,176,0.94
+BST-Ag2Se,450,422,228,1.18
+Pristine-BST,300,562,156,0.68
+Pristine-BST,450,178,196,0.92

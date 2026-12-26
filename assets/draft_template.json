@@ -1,0 +1,88 @@
+{
+  "figure_elements": [
+    {
+      "figure_id": "Figure 1",
+      "panel": "a",
+      "chart_family": "curve",
+      "source_image": "figure_1_example.svg",
+      "axis_x": {"label": "Temperature", "type": "linear", "unit": "K", "ticks": [300, 400, 500]},
+      "axis_y": {"label": "Electrical conductivity", "type": "log10", "unit": "S/cm", "ticks": [10, 100, 1000]},
+      "legend_series": [
+        {"name": "Doped sample", "color_or_marker": "#1D4ED8", "axis_used": "left_y"}
+      ],
+      "error_bar_definition": "unspecified",
+      "sample_size_n": "not_reported",
+      "significance_markers": "not_reported",
+      "readings": [
+        {
+          "series": "Doped sample",
+          "x_value": 400,
+          "x_unit": "K",
+          "y_value": 420,
+          "y_unit": "S/cm",
+          "reading_source": "pixel_calibrated",
+          "uncertainty_bound": "±1.8% (±0.5 px)",
+          "epistemic_level": "directly_readable",
+          "locator": "Figure 1(a) #1D4ED8 curve at 400 K"
+        }
+      ]
+    }
+  ],
+  "axis_calibrations": [
+    {
+      "figure_id": "Figure 1",
+      "panel": "a",
+      "axis": "y",
+      "scale_type": "log10",
+      "unit": "S/cm",
+      "anchors": [
+        {"pixel": 260, "value": 10},
+        {"pixel": 160, "value": 100},
+        {"pixel": 60, "value": 1000}
+      ]
+    }
+  ],
+  "scale_bars": [],
+  "crosschecks": [
+    {
+      "check_id": "XC01",
+      "variable": "Metric name",
+      "figure_locator": "manuscript_excerpt.md P002",
+      "figure_value": 1.42,
+      "figure_unit": "zT",
+      "reference_locator": "table_1.csv R1C4",
+      "reference_value": 1.18,
+      "reference_unit": "zT",
+      "verdict": "source_conflict",
+      "note": "Bilateral values preserved without averaging."
+    }
+  ],
+  "claims": [
+    {
+      "text": "Example grounded claim.",
+      "epistemic_level": "directly_readable",
+      "evidence": [
+        {"paragraph_id": "P001", "fidelity": "verbatim", "quote": "Exact verbatim substring from corpus."}
+      ]
+    }
+  ],
+  "answers": [
+    {
+      "question": "Example task question",
+      "answer": "Grounded answer with boundary notes.",
+      "epistemic_level": "directly_readable",
+      "evidence": [
+        {"paragraph_id": "P001", "fidelity": "verbatim", "quote": "Exact verbatim substring from corpus."}
+      ]
+    }
+  ],
+  "deliverable": "完整中文科研图表与原表综合解析说明。",
+  "contract_fields": {},
+  "uncertainties": [
+    {
+      "kind": "error_bar_definition_unspecified",
+      "item": "Figure 1(a)",
+      "detail": "原图与正文未说明误差棒口径（SD vs SEM），已诚实登记。"
+    }
+  ]
+}

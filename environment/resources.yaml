@@ -1,67 +1,64 @@
-# Resource entry point for the evaluator.
-# All paths are relative to the directory that contains SKILL.md.
 skill:
-  name: bohr-reading-02
-  version: 1.0.0
+  name: tupu-lens
+  version: 2.1.0
   entry: SKILL.md
-  license: MIT
+  license: LICENSE
 
 runtime:
   python: ">=3.10"
-  notes: "Standard library only. No third-party package is required: the bundled scripts parse PDF text layers with a dependency-free parser and fall back to reporting an honest status when no text layer exists."
-  optional_packages: []
+  preinstalled_capabilities:
+    - scientific-python
+    - pdf-text-tool
+    - pdf-render-tool
+    - ocr-tool
+  optional_python_packages:
+    - pillow
+    - numpy
+    - scipy
+    - pymupdf
+    - pypdf
+    - pdfplumber
+    - rapidocr_onnxruntime
+  fallback_behavior: "Every optional non-stdlib library is guarded by try/except ImportError. Pure Python stdlib supports SVG vector charts, CSV/TSV/Markdown/HTML/DOCX/JSON original tables, text corpus indexing, OLS calibration, SI unit checks, and 3-state honest degradation."
 
-bundled:
-  scripts:
-    - scripts/sk_entry.py
-    - scripts/sk_base.py
-    - scripts/topic.py
-    - scripts/artifacts.py
-    - scripts/pptxgen.py
-    - scripts/specialize.py
-    - scripts/sk_selftest.py
-  assets:
-    - assets/result-schema.md
-    - assets/contract-aliases.json
-    - assets/policy.json
+bundled_files:
   references:
-    - references/evidence-discipline.md
-    - references/contract-handling.md
-    - references/two-phase-workflow.md
-    - references/failure-modes.md
-    - references/artifact-pipeline.md
-  examples:
-    - examples/demo-case
-    - examples/quickstart.md
+    - references/calibration_and_chart_types.md
+    - references/evidence_crosscheck_and_contract.md
+  assets:
+    - assets/draft_template.json
+  scripts:
+    - scripts/run_skill.py
+    - tupu_lens/__init__.py
+    - tupu_lens/domain_types.py
+    - tupu_lens/metrology_math.py
+    - tupu_lens/raster_svg_probe.py
+    - tupu_lens/table_corpus_miner.py
+    - tupu_lens/crosscheck_rules.py
+    - tupu_lens/dossier_emitter.py
+    - tupu_lens/selftest_suite.py
+  samples:
+    - samples/thermoelectric_transport_case/case.json
+    - samples/thermoelectric_transport_case/task.md
+    - samples/thermoelectric_transport_case/figure_1_thermoelectric_transport.svg
+    - samples/thermoelectric_transport_case/manuscript_excerpt.md
+    - samples/thermoelectric_transport_case/table_1_zt_metrics.csv
 
-io:
-  input: /input
-  work: /app/work
-  output: /app/output
-  required_output_files:
-    - result.json
-  review_artefacts:
-    - run-review.md
-  produced_artifacts:
-    - result.json
-    - run-review.md
-    - anomaly-report.json
-  entry_script: scripts/sk_entry.py
-  entry_url: skill://scripts/sk_entry.py
-  # 两阶段工作流：脚本取证 → 执行 Agent 判断 → 脚本校验合并。
-  # work_files 由脚本产出或读取，output_files 由执行 Agent 落盘。
-  work_files:
-    - agent_tasks.json
-    - agent_judgement.json
-  workflow:
-    phases: 2
-    stage_1: scripts/sk_entry.py writes /app/output/result.json and /app/work/agent_tasks.json
-    stage_2: the executing agent writes /app/work/agent_judgement.json, then re-runs scripts/sk_entry.py
-    merge_gate: every evidence quote in the judgement file is verified verbatim against the material before it is accepted
-
-constraints:
-  text_files_max: 50
-  per_file_bytes_max: 512000
-  total_bytes_max: 2097152
-  symlinks: false
-  prepared_answers: false
+execution_contract:
+  input_dir: /input
+  work_dir: /app/work
+  output_dir: /app/output
+  entrypoint: scripts/run_skill.py
+  stages:
+    - "scan: python3 /skills/weekly-skill/scripts/run_skill.py scan --input /input --work /app/work --out /app/output"
+    - "measure (optional): python3 /skills/weekly-skill/scripts/run_skill.py measure --kind curve|peaks|bars --image <path> --box x0,y0,x1,y1 --y-anchors ... [--x-anchors ...] --color '#RRGGBB'"
+    - "build: python3 /skills/weekly-skill/scripts/run_skill.py build --input /input --work /app/work --out /app/output --autofix"
+  outputs:
+    - /app/output/result.json
+    - /app/output/figure-report.md
+    - /app/output/figure-elements.json
+    - /app/output/axis-calibration.json
+    - /app/output/tables-extracted.json
+    - /app/output/reconstructed-data.csv
+    - /app/output/crosscheck-matrix.csv
+    - /app/output/anomaly-report.json
