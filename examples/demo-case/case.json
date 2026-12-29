@@ -1,0 +1,14 @@
+{
+  "case_id": "demo-ssb-cycling-audit-01",
+  "topic_title": "Solid-State Battery Cycling & Interface Figure Audit (Minimal Demo)",
+  "task_instruction": "Parse the supplied cycling curve SVG figure, extract both CSV and Markdown tables, cross-check manuscript capacity claims against table values, audit unspecified error bars, and honestly register the missing-pixel SEM figure and its stated 500 nm scale bar without fabricating pixel readings.",
+  "output_contract": {
+    "case_id": "exact match to input case_id",
+    "status": "answered|partial|insufficient_evidence|input_error",
+    "result": "structured synthesis of figures, calibrations, scale bars, tables, and cross-checks",
+    "claims": "list of grounded claims with verbatim corpus quotes",
+    "evidence": "list of verified verbatim anchors and figure/table locators",
+    "uncertainties": "explicit missing-pixel gaps, unspecified error-bar definitions, and numerical conflicts"
+  },
+  "is_minimal_example": true
+}

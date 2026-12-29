@@ -1,67 +1,56 @@
 ---
-name: tupu-lens
-description: 面向科学文献图件与随附原始数据表的计量级解析与跨源校验套件：支持光栅与矢量图坐标最小二乘标定、曲线/光谱/柱图量测、全格式原表提取、表图文数值与单位一致性审计及未供图缺口诚实登记。
+name: scifig-evidence-auditor
+description: Audits scientific figures, axis calibrations, micrograph scale bars, error-bar definitions, and figure-table-text numerical consistency with verbatim evidence grounding and missing-pixel gap accounting.
 ---
 
-# 图谱棱镜（TupuLens）：科研图件计量与跨源核查手册
+# 科研图表证据核验器（SciFig Evidence Auditor）
 
-## 一、素材边界与快速收敛规则
+## 边界规则与收敛纪律
 
-1. **以实供文件为唯一事实基准**：只针对 `/input/` 实际交付的原图（光栅或 SVG 矢量图）、全部原表（CSV/TSV/Markdown/HTML/DOCX/JSON/PDF）及原文段落展开计量与核查；绝不凭领域标签猜造缺失数值。
-2. **未供像素图注硬隔离**：文稿提及但未提供对应图像像素的图件，必须如实记入 `missing_pixel_figure_gaps` 与 `uncertainties`，严禁虚构读数或将其视为待补齐隐藏任务。
-3. **非定量图件如实定性**：对实验装置图、原理示意图或无刻度/无比例尺照片，将坐标标定置为 `not_applicable`，仅客观描述可见元件与标注文字。
-4. **严格命令纪律（目标 `5–6` 轮收敛）**：
-   - 仅运行纯 `python3 /skills/weekly-skill/scripts/run_skill.py ...` 命令，**禁止**拼接管道或重定向，**禁止**执行 `python3 -c` 临时算式或 `ls`/`head`/`cat`/`list_dir` 探查，**禁止**阅读 `scripts/*.py`、`tupu_lens/*.py` 或 `SUBMISSION.md`。
-   - 常规案例直接按本页第四节蓝图操作，无需额外读取 `references/` 或 `assets/`；须于第 4 轮前一次性用 `write_file` 写出 `/app/work/analysis_draft.json` 并随即执行阶段三校验落盘。
+- **素材实证边界**：严格依据 `/input/` 实供原图、全部原表（CSV/TSV/Markdown/HTML/DOCX/JSON/PDF）与原文作答。文中提及但未附像素的图号必须记入 `missing_pixel_figure_gaps` 与 `uncertainties`，严禁推测或补填未供像素图的刻度、读数及比例尺像素长度。
+- **契约与三态诚实**：`/app/output/result.json` 必须精确回填 `/input/case.json` 的 `case_id` 并覆盖 `output_contract` 全部根键，单文件控制在 `20 KB` 内。字段坚持三态分离：`reported`（带定位与逐字引文）、`not_reported`（留空并登记缺口）、`not_applicable`（不适用）；常规可解案例按契约选用正常完成态（如 `answered`），不默认填 `partial`。
+- **高效工具约束（目标 5 轮收敛）**：只调用纯 `python3 /skills/weekly-skill/scripts/run_skill_safe.py ...` 命令，不拼管道、重定向或自定义探测脚本，不读源码或提交说明。最迟第 4 轮一次性写出 `/app/work/agent_analysis.json` 并终检落盘。
 
-## 二、三阶段非阻塞流水线
+## 四步闭环命令
 
-### 阶段 1：确定性资产盘点与原表提取（`scan`）
-```bash
-python3 /skills/weekly-skill/scripts/run_skill.py scan --input /input --work /app/work --out /app/output
-```
-命令自动扫描实供图件（尺寸、多子图框、TIFF/OME/ImageJ 物理比例尺、主色系、SVG 刻度与路径、OCR 刻度及裁剪/过曝异常），全量抽取原表至 `/app/output/tables-extracted.json`，生成 `[Pnnn]`/`[TBL-Tn]` 逐字索引、未供像素图注清单及 `<=5.4 KB` 中文简报 `/app/work/stage1_brief.md`；若输入缺失或为空，零退出码诚实输出 `insufficient_evidence` 或 `input_error`。
+1. **素材与表格盘点**：
+   ```bash
+   python3 /skills/weekly-skill/scripts/run_skill_safe.py inspect --input /input --work /app/work --out /app/output
+   ```
+   输出 `/app/work/stage1_brief.md`、`/app/work/inventory.json`、`/app/output/tables-extracted.json` 及首版基线结果。
+2. **并行研读与按需曲线取点**：
+   并行读取 `/app/work/stage1_brief.md`、`/input/case.json`、`/input/task.md` 及 `/app/output/tables-extracted.json`。如需对彩色曲线做像素标定采样（至多 2 次）：
+   ```bash
+   python3 /skills/weekly-skill/scripts/run_skill_safe.py digitize --image /input/<图件> --box x0,y0,x1,y1 --x-anchors px1:v1,px2:v2 --y-anchors py1:v1,py2:v2 --x-scale linear --y-scale log10 --color "#0072B2" --samples 6
+   ```
+3. **一次性写入分析草稿**：按下方结构用 `write_file` 写入 `/app/work/agent_analysis.json`。
+4. **计量校验与七件产物终检**：
+   ```bash
+   python3 /skills/weekly-skill/scripts/run_skill_safe.py finalize --input /input --work /app/work --out /app/output --agent-json /app/work/agent_analysis.json
+   ```
+   自动生成 `result.json`、`figure-report.md`、`figure-elements.json`、`axis-calibration.json`、`tables-extracted.json`、`reconstructed-data.csv` 与 `crosscheck-matrix.csv`。若 stdout 返回 `"ok": true` 立即收尾总结；若存在 `hard_errors` 仅修对应字段重跑一次。
 
-### 阶段 2：精读素材、按需像素量测与撰写分析草稿
-并行 `read_file` 阅读 `/app/work/stage1_brief.md`、`/input/case.json`、`/input/task.md` 与 `/app/output/tables-extracted.json`。对光栅图需精确提取曲线、光谱峰或柱高/误差须线时，按需直接调用（至多 2 次）：
-```bash
-python3 /skills/weekly-skill/scripts/run_skill.py measure --kind curve --image /input/<图> --box x0,y0,x1,y1 --x-anchors px1:v1,px2:v2 --y-anchors py1:v1,py2:v2 --x-scale linear --y-scale log10 --color "#RRGGBB" --samples 8
-python3 /skills/weekly-skill/scripts/run_skill.py measure --kind peaks --image /input/<图> --box x0,y0,x1,y1 --x-anchors px1:v1,px2:v2 --y-anchors py1:v1,py2:v2 --color "#RRGGBB" --max-peaks 5
-python3 /skills/weekly-skill/scripts/run_skill.py measure --kind bars --image /input/<图> --box x0,y0,x1,y1 --y-anchors py1:v1,py2:v2 --color "#RRGGBB"
-```
-随后将结构化解析与中文综合评述一次性写入 `/app/work/analysis_draft.json`。
+## 核心审校要点
 
-### 阶段 3：非阻塞核验、自修复与无损落盘（`build --autofix`）
-```bash
-python3 /skills/weekly-skill/scripts/run_skill.py build --input /input --work /app/work --out /app/output --autofix
-```
-该步骤以非阻塞模式运行（固定退出码 `0`），自动完成：OLS 线性/对数标定与尺度错配拦截、显微比例尺复核、误差棒语义归一化、轻度漂移引文回正、SI 单位与数值冲突核查、动态契约根键闭合与无损压缩，产出完整 7 节中文 `/app/output/figure-report.md`、`figure-elements.json`、`axis-calibration.json`、`reconstructed-data.csv`、`crosscheck-matrix.csv`、`anomaly-report.json` 及严格 `<=22,528 B` 的 `result.json`。**一旦 stdout 返回 `"ok": true`，严禁再调用任何工具复查输出目录或 JSON，立刻停止调用并输出简明中文总结**；若存在 `blocking_issues`，仅修订一次草稿并重跑 `build --autofix`。
+- **轴尺度与单位量级**：逐子图核对 `linear`/`log10`/`broken`/`dual_y`，守住 `mV` 与 `V`、`nm` 与 `µm` 等量级边界；具备 `>=2` 锚点时入 `axis_calibrations` 供脚本校验残差及线性/对数误标。
+- **比例尺登记（`scale_bars`）**：显微图无论是否提供像素，只要图注或正文给出标称长度（如 `500 nm`），一律填入 `scale_bars`；实供图像按实测填写 `pixel_length`，未供像素时 `pixel_length` 必须为 `null`。
+- **误差棒与读数精度**：每张实供子图显式标注 `error_bar_definition`（`SD`/`SEM`/`95% CI`/`IQR`/`range`/`none`/`unspecified`，未注明时必写 `unspecified`）与 `sample_size_n`（未报填 `"not_reported"`）。每条读数附 `reading_source` 与 `uncertainty_bound`（如 `±0.5 px` 或 `±5% visual tolerance`），目测估读禁止编造 `>=4` 位小数。
+- **多源交叉核验与逐字引证**：在 `crosschecks` 中并列比对图、表、正文共享变量、图注与原表样本量 `n` 一致性（`consistent`/`discrepancy`）、误差棒语义口径及原表独有正文未述指标（`table_only_text_silent`）；严禁构造跨概念错配比对（如拿 `log10` 轴尺度比对 `48 mV/dec` 斜率）。量级错误标 `unit_mismatch`，真实数值冲突标 `discrepancy` 并双边保留原值不取均值；禁止将视觉相关性夸大为因果证明。文本/原表 `fidelity="verbatim"` 的 `quote` 须摘自原文连续片段（终检自动执行 `>=0.85` 近似对齐并拦截伪造引文）。详见 [审校细则](references/audit-protocol.md) 与 [标定指南](references/calibration-guide.md)。
 
-## 三、四项计量核心口径
+## `/app/work/agent_analysis.json` 紧凑格式
 
-1. **尺度与单位精准**：逐面板（`a/b/c` 严禁错配）声明轴尺度（`linear`/`log10`/`broken`/`dual_y`）及原始单位（区分 `mV/V`、`µV/K` 与 `mV/K`、`nm/µm`）；提供 `>=2` 锚点入 `axis_calibrations` 复核残差与半像素误差界。
-2. **要素与统计完备**：完整提取图例系列、数据点、光谱峰/半高宽、显著性记号、比例尺与全部原表单元格；含误差棒子图必填 `error_bar_definition`（`SD`/`SEM`/`95% CI`/`IQR`/`range`/`none`/`unspecified`，未写明须填 `unspecified`）与 `sample_size_n`（未报填 `"not_reported"`）。
-3. **认知分级与冲突保留**：每条论断标明 `epistemic_level`（`directly_readable` / `reasonable_inference` / `undetermined` / `not_applicable`）；`crosschecks[]` 中比对图表、原表与正文共享量，单位错配标 `unit_mismatch`，真实冲突标 `source_conflict` 且双边保留原值与定位（禁止静默平均）；严禁由视觉相关直接断言因果证明。
-4. **读数溯源与逐字证据**：图内数值必填 `reading_source`（`explicit_label_printed` | `pixel_calibrated` | `visual_estimate` | `table_exact`）、`uncertainty_bound` 与 `locator`；`visual_estimate` 禁止虚构原文未印的 `>=4` 位小数；`fidelity="verbatim"` 的 `quote` 必须为原文或原表连续逐字子串。
-
-## 四、`/app/work/analysis_draft.json` 紧凑结构
+> `contract_fields` **仅用于**补充 `/input/case.json` 额外声明的自定义根键；**严禁**将 `case_id`、`status`、`result`、`claims`、`evidence`、`uncertainties`、`answers` 写入 `contract_fields` 覆盖结构化核心键。
 
 ```json
 {
-  "figure_elements": [{"figure_id": "Figure 1", "panel": "a", "chart_family": "curve", "source_image": "fig1.svg", "axis_x": {"label": "Temperature", "type": "linear", "unit": "K", "ticks": [300, 450, 550]}, "axis_y": {"label": "Conductivity", "type": "log10", "unit": "S/cm", "ticks": [10, 100, 1000]}, "legend_series": [{"name": "Sample A", "color_or_marker": "#1D4ED8", "axis_used": "left_y"}], "error_bar_definition": "unspecified", "sample_size_n": 3, "significance_markers": "not_reported", "readings": [{"series": "Sample A", "x_value": 450, "x_unit": "K", "y_value": 310, "y_unit": "S/cm", "reading_source": "pixel_calibrated", "uncertainty_bound": "±2.1% (±0.5 px)", "epistemic_level": "directly_readable", "locator": "Figure 1(a) #1D4ED8 curve at 450 K"}]}],
-  "axis_calibrations": [{"figure_id": "Figure 1", "panel": "a", "axis": "y", "scale_type": "log10", "unit": "S/cm", "anchors": [{"pixel": 260, "value": 10}, {"pixel": 160, "value": 100}, {"pixel": 60, "value": 1000}]}],
-  "scale_bars": [],
-  "crosschecks": [{"check_id": "XC01", "variable": "Peak zT", "figure_locator": "manuscript_excerpt.md P002", "figure_value": 1.42, "figure_unit": "zT", "reference_locator": "table_1_zt_metrics.csv R1C4", "reference_value": 1.18, "reference_unit": "zT", "verdict": "source_conflict", "note": "双边保留正文 1.42 与原表 1.18，不静默取均值。"}],
-  "claims": [{"text": "...", "epistemic_level": "directly_readable", "evidence": [{"paragraph_id": "P002", "fidelity": "verbatim", "quote": "<原文连续逐字子串>"}]}],
-  "answers": [{"question": "...", "answer": "...", "epistemic_level": "directly_readable", "evidence": [{"paragraph_id": "P002", "fidelity": "verbatim", "quote": "<原文连续逐字子串>"}]}],
-  "deliverable": "<完整中文科研图表与原表综合分析>",
-  "contract_fields": {"<仅补充 case.json 其余契约键>": "..."},
+  "figure_elements": [{"figure_id": "Figure 1", "panel": "a", "source_image": "fig1.png", "axis_x": {"label": "Cycle", "type": "linear", "unit": "cycles", "ticks": [0, 100, 200]}, "axis_y": {"label": "Capacity", "type": "linear", "unit": "mAh/g", "ticks": [120, 160, 200]}, "legend_series": [{"name": "Coated", "color_or_marker": "#0072B2", "axis_used": "left_y"}], "error_bar_definition": "unspecified", "sample_size_n": 4, "significance_markers": "not_reported", "readings": [{"series": "Coated", "x_value": 100, "x_unit": "cycles", "y_value": 184.0, "y_unit": "mAh/g", "reading_source": "pixel_calibrated", "uncertainty_bound": "±0.8 mAh/g (±0.5 px)", "locator": "Figure 1(a) blue trace at x=100"}]}],
+  "axis_calibrations": [{"figure_id": "Figure 1", "panel": "a", "axis": "y", "scale_type": "linear", "unit": "mAh/g", "anchors": [{"pixel": 260, "value": 120}, {"pixel": 60, "value": 220}]}],
+  "scale_bars": [{"figure_id": "Figure 2", "labeled_length": 500, "unit": "nm", "pixel_length": null, "locator": "P003 caption"}],
+  "crosschecks": [{"check_id": "XC01", "variable": "Discharge capacity", "figure_locator": "P002 manuscript", "figure_value": 182, "figure_unit": "mAh/g", "reference_locator": "T01 R1C2", "reference_value": 194, "reference_unit": "mAh/g", "verdict": "discrepancy", "note": "Both values preserved without averaging."}],
+  "claims": [{"text": "...", "kind": "reported", "evidence": [{"source_id": "P002", "locator": "P002", "fidelity": "verbatim", "quote": "<原文连续片段>"}]}],
+  "answers": [{"question": "...", "answer": "...", "evidence": [{"source_id": "P002", "locator": "P002", "fidelity": "verbatim", "quote": "<原文连续片段>"}]}],
+  "deliverable": "<结构化中文图表与原表综合结论>",
+  "contract_fields": {"<仅填核心键以外的额外自定义契约键>": "..."},
   "uncertainties": [{"kind": "pixel_not_supplied|error_bar_definition_unspecified|source_conflict", "item": "...", "detail": "..."}]
 }
 ```
-
-## 五、按需参考文档（渐进披露）
-
-- `references/calibration_and_chart_types.md`：五类科研图件标定口径、光谱半高宽、误差棒量测、TIFF 比例尺与非定量示意图规则。
-- `references/evidence_crosscheck_and_contract.md`：四级认知边界、SI 单位家族换算、双边冲突保留、未供像素缺口隔离与动态契约压缩细则。
-- `assets/draft_template.json`：完整分析草稿 JSON 参考蓝图。

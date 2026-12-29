@@ -1,25 +1,25 @@
-# 作品说明：图谱棱镜（TupuLens）科研图表计量解析与跨源校验套件
+# 作品交付说明：科研图表证据核验器（SciFig Evidence Auditor）
 
 ## 好任务
 
-科研论文的关键实验结论常分散在坐标曲线图、光谱图、统计柱状/箱线图、显微图像、多子图面板以及随附数据表和正文段落之中。通用模型在不借助专用计量流程时，容易暴露四类结构性短板：其一，混淆线性与对数坐标轴或忽略单位量级差异（如 `µV/K` 与 `mV/K`、`mV` 与 `V`、`nm` 与 `µm`）；其二，把肉眼估读写成虚假高精度小数，或对未注明的误差棒定义（`SD`、`SEM`、`95% CI`、`IQR`）和样本量 `n` 随意补猜；其三，面对正文与数据表之间的真实矛盾静默折中，或把相关性曲线过度推断为因果证明；其四，当实际输入仅给出部分原图像素与全部原表时，误依据正文图注为缺像素图件杜撰数据点。打造一套轻量离线、带确定性计量校验与诚实边界护栏的科研图表解析工具，对文献复现与学术审稿具有明确的落地价值。
+学术文献里的核心实验证据横跨曲线图、统计图、显微图、数据附表与正文段落。普通大模型在读图审稿中高频出现四类硬伤：一是混淆对数刻度与线性刻度或丢失 `mV/V`、`nm/µm` 单位前缀；二是将未标明含义的误差棒擅自当作 `SD` 或 `SEM`，或给肉眼估计附带虚高小数位；三是面对正文文字与表格单元格之间的数值矛盾时含糊带过甚至静默取平均；四是在输入仅提供单张实供图像与多份原表时，顺手为缺失像素的其余图注编造读数或比例尺像素值。打造一套可复核、带计量护栏的图表核验 Skill，对论文审稿与实验数据复现具有直接工程意义。
 
 ## 好作品
 
-本套件采用 65 行高信噪比中文 `SKILL.md`、两份按需渐进参考手册、可复用草稿模板，以及完全独立设计的类型化 Python 核心包 `tupu_lens/`（含 `domain_types`、`metrology_math`、`raster_svg_probe`、`table_corpus_miner`、`crosscheck_rules`、`dossier_emitter`、`selftest_suite` 七个职责单一模块与 `scripts/run_skill.py` 薄路由）：
+本 Skill 采用精简中文规程（`SKILL.md`）搭配五模块零外依优先 Python 引擎（`scripts/run_skill_safe.py` + `scripts/scifig_verifier/{schema_types,media_ingestor,metrology_auditor,artifact_builder}.py`）：
 
-1. **阶段一资产盘点与原表提取（`scan`）**：同时支持光栅图（PNG/JPEG/TIFF/BMP/WebP）与纯标准库 SVG 矢量图解析，自动读取尺寸、多子图框、OME-TIFF/ImageJ/基线 TIFF 三级物理比例尺、主色系分布、SVG 刻度与路径节点、容器内可用 OCR 刻度以及过曝/暗场/裁剪异常；全量提取 CSV、TSV、Markdown、HTML、DOCX、嵌套 JSON 与 PDF 原始数据表至 `/app/output/tables-extracted.json`，同步生成 `[Pnnn]`/`[TBL-Tn]` 逐字索引、未供像素图注缺口列表与 `<=5.4 KB` 的中文简报 `/app/work/stage1_brief.md`。
-2. **按需专项量测工具（`measure`）**：提供 `--kind curve`（线性/对数双轴彩色曲线采样与半像素误差计算）、`--kind peaks`（光谱基线、峰位、峰强、突出度与半高宽提取）和 `--kind bars`（统计柱高与垂直误差棒须线自动量测）。
-3. **阶段三非阻塞校验、自修复与无损落盘（`build --autofix`）**：
-   - 执行 OLS 线性/对数坐标残差核验并在 `>=3` 锚点时自动识别尺度误标，校验显微比例尺换算系数与 SI 物理量家族单位换算；
-   - 强制执行四级认知分类（`directly_readable` / `reasonable_inference` / `undetermined` / `not_applicable`）、误差棒口径归一化、视觉估读假小数精度拦截、反因果过度外推护栏与未供像素图注防编造防火墙；
-   - 对轻度漂移引文（相似度 `>=0.85`）自动回正至原文精确子串，自动补绑已标定半像素误差界，动态闭合 `/input/case.json` 全部 `output_contract` 根键与状态枚举，无损写出完整 7 节中文 `/app/output/figure-report.md` 及 6 份配套 JSON/CSV 产物，同时将 `result.json` 稳定控制在 `<=22,528 B` 内。
-4. **零依赖回退与三态容错**：所有可选第三方库（`PIL`、`numpy`、`fitz`、`pypdf`、`pdfplumber` 等）均包裹在 `try...except ImportError` 保护下，仅靠 Python 标准库即可完成 SVG、文本与跨格式原表解析，并在输入目录缺失、空目录或空契约场景下以退出码 `0` 诚实落盘 `insufficient_evidence` / `input_error`。
+1. **多源素材与元数据采集（`inspect`）**：自动识别实供光栅图与 SVG 矢量图（尺寸、绘图框边界、主色系、裁边/过曝提示、纯标准库三层 TIFF/OME-TIFF/ImageJ 物理像素比例尺解码及可选 OCR 刻度），全量解析 CSV/TSV/Markdown/HTML/DOCX/JSON/PDF 原始表格，按段建立 `[Pnnn]` 逐字索引，并自动分拣出图注提及但无像素文件的缺口清单，生成 `<=5.5 KB` 的 `/app/work/stage1_brief.md` 便于 Agent 快速决策。另提供支持矢量与光栅双模的 `digitize` 曲线标定取点命令。
+2. **计量校准与语义审计（`finalize` / `--case`）**：既支持无损吸收并校验 Agent 撰写的 `--agent-json`，也支持脱离草稿独立完成全流程文本-表格-图注确定性交叉核验：
+   - 最小二乘校验 `linear` 与 `log10` 坐标锚点残差，自动计算 `±0.5 px` 物理误差界并拦截对数/线性误标；
+   - 统一审校 `scale_bars`（实供图像核对 TIFF 物理尺度，缺像素图强制 `pixel_length=null` 防编造）；
+   - 依据统计报告规范审校 `SD`/`SEM`/`95% CI`/`IQR`/`unspecified` 误差棒定义与样本量 `n` 关联，补齐缺失的 `uncertainty_bound` 并阻断目测伪造四位小数；
+   - 基于 SI 量纲注册表自动判别 `unit_mismatch`、`discrepancy` 与 `incomparable_metric`，并列保留双边原值；执行 `>=0.85` 近似逐字引文对齐并阻断虚假引用与因果夸大；
+   - 同步落盘 7 份产物（`result.json`、`figure-report.md`、`figure-elements.json`、`axis-calibration.json`、`tables-extracted.json`、`reconstructed-data.csv`、`crosscheck-matrix.csv`），自适应控容至 `<=20 KB` 且不丢失任何动态契约根键。
+3. **适用与降级**：核心路径仅需 Python 3.10+ 标准库即可处理文本、表格、SVG、TIFF 元数据与三态降级（缺输入返回 `input_error`，空语料返回 `insufficient_evidence`，均安全退出零码）；检测到 `Pillow`/`numpy`/`pdfplumber`/`fitz`/`pytesseract` 时自动开启增强视觉与 PDF 解析。
 
 ## 好效果
 
-以下全部验证均在本地离线沙盒与自建热电输运合成基准案例上完成（不涉及任何正式评测成绩声明）：
+全部检验均在离线沙盒内完成，不虚构任何平台评测分数：
 
-- **内置 10 项离线确定性自检（`--selftest`）**：10/10 全部通过，覆盖对数坐标精确拟合、对数误标线性陷阱拦截、显微比例尺换算、同量纲单位换算（`0.228 mV/K` vs `228 µV/K`）与错量级/超容限数值冲突拦截、光栅曲线与光谱峰量测、SVG 与未供像素缺口扫描、漂移引文自动回正、四类对抗陷阱同步拦截、`>32 KB` 冗长草稿无损压至 `<=22,528 B` 以及缺目录/空输入三态优雅降级。
-- **单包静态与三态烟雾门禁**：通过全量静态规范校验（零错误、零警告、零二进制与字节码残留、零可选依赖裸导入）及正常/缺失/空输入三态烟雾验证。
-- **本地 16,384-token 多轮 Harness 端到端复演**：在全新合成的热电材料输运双面板矢量图与原表案例（含线性/对数双子图、CSV 与 Markdown 双原表、`0.228 mV/K` 与 `228 µV/K` 单位换算核对、正文 `zT=1.42` 与原表 `1.18` 数值冲突双边保留、未说明误差棒口径及未供像素 `Figure 2` 缺口）上，加载本套件后在紧凑轮次内一次通过全部确定性校验，输出 `status="answered"`、`result.json <= 22,528 B`、100% 契约根键完整非空、原文逐字引文全部命中，完整交付中文结构化解析报告与双份可复用 CSV。
+- **内置离线自检（`--selftest`）**：覆盖对数轴 OLS 拟合与误标拦截、ImageJ TIFF 比例尺解码、`>=0.85` 引文对齐与假引文拦截、SVG 曲线数字化、单位量级冲突与缺像素编造阻断，以及正常/缺失/空输入三态健壮性。
+- **跨领域示例验证**：在自带的固态电池循环 SVG 图+表格+缺像素 SEM 案例及公开催化动力学示例上，确定性流水线均可零人工干预地抽全表格、定位正文与原表数值偏差、登记未说明误差棒与缺像素比例尺边界，且在正常可解样本上稳定产出紧凑合规的非 `partial` 结构化 `result.json`。正式对照增益以平台固定案例实际运行记录为准。

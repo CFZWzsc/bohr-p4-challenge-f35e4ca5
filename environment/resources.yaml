@@ -1,8 +1,8 @@
 skill:
-  name: tupu-lens
-  version: 2.1.0
+  name: scifig-evidence-auditor
+  version: 1.0.0
   entry: SKILL.md
-  license: LICENSE
+  license: MIT
 
 runtime:
   python: ">=3.10"
@@ -14,45 +14,41 @@ runtime:
   optional_python_packages:
     - pillow
     - numpy
-    - scipy
     - pymupdf
     - pypdf
     - pdfplumber
-    - rapidocr_onnxruntime
-  fallback_behavior: "Every optional non-stdlib library is guarded by try/except ImportError. Pure Python stdlib supports SVG vector charts, CSV/TSV/Markdown/HTML/DOCX/JSON original tables, text corpus indexing, OLS calibration, SI unit checks, and 3-state honest degradation."
+    - pytesseract
+  degradation_policy: "Pure Python standard library supports CSV, TSV, Markdown, HTML, DOCX, JSON, SVG parsing, TIFF/OME-TIFF/ImageJ header scale decoding, OLS calibration, SI crosschecking, and three-state graceful exits when optional imaging or PDF packages are absent."
 
 bundled_files:
-  references:
-    - references/calibration_and_chart_types.md
-    - references/evidence_crosscheck_and_contract.md
-  assets:
-    - assets/draft_template.json
   scripts:
-    - scripts/run_skill.py
-    - tupu_lens/__init__.py
-    - tupu_lens/domain_types.py
-    - tupu_lens/metrology_math.py
-    - tupu_lens/raster_svg_probe.py
-    - tupu_lens/table_corpus_miner.py
-    - tupu_lens/crosscheck_rules.py
-    - tupu_lens/dossier_emitter.py
-    - tupu_lens/selftest_suite.py
-  samples:
-    - samples/thermoelectric_transport_case/case.json
-    - samples/thermoelectric_transport_case/task.md
-    - samples/thermoelectric_transport_case/figure_1_thermoelectric_transport.svg
-    - samples/thermoelectric_transport_case/manuscript_excerpt.md
-    - samples/thermoelectric_transport_case/table_1_zt_metrics.csv
+    - scripts/run_skill_safe.py
+    - scripts/scifig_verifier/__init__.py
+    - scripts/scifig_verifier/schema_types.py
+    - scripts/scifig_verifier/media_ingestor.py
+    - scripts/scifig_verifier/metrology_auditor.py
+    - scripts/scifig_verifier/artifact_builder.py
+  references:
+    - references/audit-protocol.md
+    - references/calibration-guide.md
+  examples:
+    - examples/demo-case/case.json
+    - examples/demo-case/task.md
+    - examples/demo-case/manuscript_notes.md
+    - examples/demo-case/table_cycling_metrics.csv
+    - examples/demo-case/figure_1_capacity_retention.svg
 
 execution_contract:
   input_dir: /input
   work_dir: /app/work
   output_dir: /app/output
-  entrypoint: scripts/run_skill.py
-  stages:
-    - "scan: python3 /skills/weekly-skill/scripts/run_skill.py scan --input /input --work /app/work --out /app/output"
-    - "measure (optional): python3 /skills/weekly-skill/scripts/run_skill.py measure --kind curve|peaks|bars --image <path> --box x0,y0,x1,y1 --y-anchors ... [--x-anchors ...] --color '#RRGGBB'"
-    - "build: python3 /skills/weekly-skill/scripts/run_skill.py build --input /input --work /app/work --out /app/output --autofix"
+  entrypoint: scripts/run_skill_safe.py
+  commands:
+    inspect: "python3 /skills/weekly-skill/scripts/run_skill_safe.py inspect --input /input --work /app/work --out /app/output"
+    digitize: "python3 /skills/weekly-skill/scripts/run_skill_safe.py digitize --image <path> --box x0,y0,x1,y1 --x-anchors px1:v1,px2:v2 --y-anchors py1:v1,py2:v2 --color '#0072B2'"
+    finalize: "python3 /skills/weekly-skill/scripts/run_skill_safe.py finalize --input /input --work /app/work --out /app/output --agent-json /app/work/agent_analysis.json"
+    single_case: "python3 /skills/weekly-skill/scripts/run_skill_safe.py --case /input/case.json --output /app/output/result.json"
+    selftest: "python3 /skills/weekly-skill/scripts/run_skill_safe.py --selftest"
   outputs:
     - /app/output/result.json
     - /app/output/figure-report.md
@@ -61,4 +57,3 @@ execution_contract:
     - /app/output/tables-extracted.json
     - /app/output/reconstructed-data.csv
     - /app/output/crosscheck-matrix.csv
-    - /app/output/anomaly-report.json
