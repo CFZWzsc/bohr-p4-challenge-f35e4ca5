@@ -1,4 +1,4 @@
-"""Domain data structures, enums, and SI dimensional unit registry."""
+"""Domain data structures, enums, contract normalizer, and SI dimensional unit registry."""
 
 from __future__ import annotations
 
@@ -20,11 +20,21 @@ class AxisScale(str, Enum):
 class ErrorBarType(str, Enum):
     SD = "SD"
     SEM = "SEM"
+    SE = "SE"
     CI95 = "95% CI"
     IQR = "IQR"
+    MAD = "MAD"
     RANGE = "range"
     NONE = "none"
+    NOT_APPLICABLE = "not_applicable"
     UNSPECIFIED = "unspecified"
+
+
+class EpistemicLevel(str, Enum):
+    DIRECTLY_READABLE = "directly_readable"
+    REASONABLE_INFERENCE = "reasonable_inference"
+    UNDETERMINED = "undetermined"
+    NOT_APPLICABLE = "not_applicable"
 
 
 class EvidenceOrigin(str, Enum):
@@ -41,6 +51,7 @@ class CheckVerdict(str, Enum):
     INCOMPARABLE = "incomparable_metric"
     UNSPECIFIED_ERRORBAR = "error_bar_unspecified"
     MISSING_PIXEL = "missing_pixel_gap"
+    TABLE_ONLY_SILENT = "table_only_text_silent"
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,13 +198,32 @@ UNIT_TABLE: dict[str, UnitSpec] = {
 }
 
 _ERROR_BAR_RULES: tuple[tuple[re.Pattern[str], ErrorBarType], ...] = (
-    (re.compile(r"\b(95\s*%?\s*c\.?i\.?|confidence\s+interval)\b", re.I), ErrorBarType.CI95),
-    (re.compile(r"\b(s\.?e\.?m\.?|standard\s+error(\s+of\s+the\s+mean)?)\b", re.I), ErrorBarType.SEM),
-    (re.compile(r"\b(s\.?d\.?|standard\s+deviation|std\.?\s*dev\.?)\b", re.I), ErrorBarType.SD),
-    (re.compile(r"\b(iqr|interquartile\s+range)\b", re.I), ErrorBarType.IQR),
-    (re.compile(r"\b(min[-\s]*max|range)\b", re.I), ErrorBarType.RANGE),
-    (re.compile(r"\b(none|no\s+error\s*bars?|absent)\b", re.I), ErrorBarType.NONE),
+    (re.compile(r"(?:\b95\s*%?\s*c\.?i\.?\b|\bconfidence\s+interval\b|置信区间)", re.I), ErrorBarType.CI95),
+    (re.compile(r"(?:\bs\.?e\.?m\.?\b|\bstandard\s+error\s+of\s+the\s+mean\b|均数标准误|标准误)", re.I), ErrorBarType.SEM),
+    (re.compile(r"(?:\bs\.?d\.?\b|\bstandard\s+deviation\b|\bstd\.?\s*dev\.?\b|标准差)", re.I), ErrorBarType.SD),
+    (re.compile(r"(?:\biqr\b|\binterquartile\s+range\b|四分位距)", re.I), ErrorBarType.IQR),
+    (re.compile(r"(?:\bmad\b|\bmedian\s+absolute\s+deviation\b|中位绝对偏差)", re.I), ErrorBarType.MAD),
+    (re.compile(r"(?:\bs\.?e\.?\b|\bstandard\s+error\b)", re.I), ErrorBarType.SE),
+    (re.compile(r"(?:\bmin[-\s]*max\b|\brange\b|极差)", re.I), ErrorBarType.RANGE),
+    (re.compile(r"(?:\bnot_applicable\b|\bnot\s+applicable\b|不适用)", re.I), ErrorBarType.NOT_APPLICABLE),
+    (re.compile(r"(?:\bnone\b|\bno\s+error\s*bars?\b|\babsent\b|无误差棒|无误差线)", re.I), ErrorBarType.NONE),
 )
+
+_EPISTEMIC_MAP: dict[str, EpistemicLevel] = {
+    "directly_readable": EpistemicLevel.DIRECTLY_READABLE,
+    "reported": EpistemicLevel.DIRECTLY_READABLE,
+    "direct": EpistemicLevel.DIRECTLY_READABLE,
+    "直接可读": EpistemicLevel.DIRECTLY_READABLE,
+    "reasonable_inference": EpistemicLevel.REASONABLE_INFERENCE,
+    "inferred": EpistemicLevel.REASONABLE_INFERENCE,
+    "summary": EpistemicLevel.REASONABLE_INFERENCE,
+    "合理推断": EpistemicLevel.REASONABLE_INFERENCE,
+    "undetermined": EpistemicLevel.UNDETERMINED,
+    "uncertain": EpistemicLevel.UNDETERMINED,
+    "无法确定": EpistemicLevel.UNDETERMINED,
+    "not_applicable": EpistemicLevel.NOT_APPLICABLE,
+    "不适用": EpistemicLevel.NOT_APPLICABLE,
+}
 
 
 def canonicalize_unit_key(raw: str) -> str:
@@ -229,12 +259,80 @@ def lookup_unit(raw: str) -> UnitSpec | None:
 
 def parse_error_bar_type(raw: Any) -> ErrorBarType:
     txt = str(raw or "").strip()
-    if not txt or txt.lower() in {"unspecified", "unknown", "not_reported", "not specified", "n/a", "null"}:
+    low = txt.lower()
+    if not txt or low in {
+        "unspecified",
+        "unknown",
+        "not_reported",
+        "not reported",
+        "not specified",
+        "n/a",
+        "null",
+        "未说明",
+        "未报告",
+        "未注明",
+    }:
         return ErrorBarType.UNSPECIFIED
     for pat, kind in _ERROR_BAR_RULES:
         if pat.search(txt):
             return kind
     return ErrorBarType.UNSPECIFIED
+
+
+def normalize_epistemic_level(raw: Any, default: EpistemicLevel = EpistemicLevel.DIRECTLY_READABLE) -> str:
+    key = str(raw or "").strip().lower()
+    if key in _EPISTEMIC_MAP:
+        return _EPISTEMIC_MAP[key].value
+    return default.value
+
+
+def parse_output_contract(raw_contract: Any) -> tuple[dict[str, Any], list[str], list[str]]:
+    """Normalize dict- or list-shaped output_contract into (contract_map, ordered_keys, allowed_statuses)."""
+    contract_map: dict[str, Any] = {}
+    ordered_keys: list[str] = []
+    allowed_statuses: list[str] = []
+
+    if isinstance(raw_contract, dict):
+        for k, v in raw_contract.items():
+            ks = str(k).strip()
+            if not ks:
+                continue
+            contract_map[ks] = v
+            ordered_keys.append(ks)
+        st_spec = contract_map.get("status")
+        if isinstance(st_spec, str) and "|" in st_spec:
+            allowed_statuses = [tok.strip() for tok in st_spec.split("|") if tok.strip()]
+        elif isinstance(st_spec, dict) and isinstance(st_spec.get("enum"), list):
+            allowed_statuses = [str(tok).strip() for tok in st_spec["enum"] if str(tok).strip()]
+    elif isinstance(raw_contract, list):
+        for item in raw_contract:
+            if isinstance(item, str) and item.strip():
+                ks = item.strip()
+                if ks not in contract_map:
+                    contract_map[ks] = "required"
+                    ordered_keys.append(ks)
+            elif isinstance(item, dict):
+                ks = str(item.get("name") or item.get("key") or item.get("field") or "").strip()
+                if ks and ks not in contract_map:
+                    contract_map[ks] = item.get("type") or item.get("description") or "required"
+                    ordered_keys.append(ks)
+    return contract_map, ordered_keys, allowed_statuses
+
+
+def normalize_case_meta(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize case.json schema aliases while preserving original fields."""
+    out = dict(raw) if isinstance(raw, dict) else {}
+    case_id = str(out.get("case_id") or out.get("id") or "unknown-case").strip()
+    topic_title = str(out.get("topic_title") or out.get("title") or "Scientific Figure & Table Audit").strip()
+    task_instruction = str(out.get("task_instruction") or out.get("instruction") or "").strip()
+    cmap, okeys, allowed = parse_output_contract(out.get("output_contract"))
+    out["case_id"] = case_id
+    out["topic_title"] = topic_title
+    out["task_instruction"] = task_instruction
+    out["output_contract_map"] = cmap
+    out["output_contract_keys"] = okeys
+    out["allowed_statuses"] = allowed
+    return out
 
 
 def parse_number(raw: Any) -> float | None:
@@ -290,7 +388,6 @@ def compare_physical_values(
                 CheckVerdict.CONSISTENT,
                 f"Equivalent after SI conversion ({val_a:g} {spec_a.canonical} == {val_b:g} {spec_b.canonical}, diff {rel_diff * 100:.2f}%).",
             )
-        # Same raw magnitude with different prefix factor -> classic unit-order mismatch (e.g., 220 mV vs 220 V)
         raw_denom = max(abs(val_a), abs(val_b), 1e-12)
         raw_diff = abs(val_a - val_b) / raw_denom
         base_ratio = abs(base_a) / max(abs(base_b), zero_floor)
@@ -311,7 +408,6 @@ def compare_physical_values(
             f"(relative diff {rel_diff * 100:.2f}%; both preserved side-by-side).",
         )
 
-    # Fallback when units are custom/unregistered strings
     if ka and kb and ka != kb:
         return (
             CheckVerdict.UNIT_MISMATCH,
@@ -329,9 +425,12 @@ def compare_physical_values(
 
 def normalize_figure_id(label: str) -> str:
     txt = str(label or "").strip().lower()
-    m = re.search(r"(?:figure|fig\.?|图)[\s._-]*([s]?\d+)([a-z])?", txt, re.I)
+    m = re.search(r"(?:extended\s+data\s+fig(?:ure)?\.?|figures?|figs?\.?|附图|图)[\s._-]*([s]?\d+)([a-z])?", txt, re.I)
     if m:
         return f"fig{m.group(1).lower()}"
+    m_plain = re.search(r"(?:^|[_\-\s])(?:img|panel|chart|plot)[_\-\s]*([s]?\d+)", txt, re.I)
+    if m_plain:
+        return f"fig{m_plain.group(1).lower()}"
     return re.sub(r"[^a-z0-9]+", "", txt)
 
 
@@ -353,8 +452,10 @@ class AxisAuditResult:
     intercept: float | None = None
     r_squared: float | None = None
     max_residual: float | None = None
+    nrmse: float | None = None
     half_pixel_bound: str = ""
     alt_scale_r_squared: float | None = None
+    alt_scale_nrmse: float | None = None
     scale_mislabel_suspected: bool = False
     issues: list[str] = field(default_factory=list)
 
@@ -385,6 +486,7 @@ class TableSnapshot:
     headers: list[str]
     rows: list[list[str]]
     source_format: str
+    page: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -409,11 +511,15 @@ class ImageDiagnostic:
     format_name: str
     width: int
     height: int
+    status: str = "ok"
     plot_box_hint: list[int] = field(default_factory=list)
+    margin_ink: dict[str, int] = field(default_factory=dict)
     dominant_colors: list[str] = field(default_factory=list)
     subpanel_hint: str = "single_or_unchecked"
     tiff_scale: dict[str, Any] = field(default_factory=dict)
+    scalebar_candidates: list[dict[str, Any]] = field(default_factory=list)
     svg_text_hints: list[str] = field(default_factory=list)
+    ocr_ticks: list[dict[str, Any]] = field(default_factory=list)
     ocr_tokens: list[str] = field(default_factory=list)
     quality_flags: list[str] = field(default_factory=list)
 

@@ -39,7 +39,10 @@ def _emit_compact_stdout(payload: dict) -> None:
     if len(text.encode("utf-8")) > 1950:
         slim = {
             k: payload[k]
-            for k in ("ok", "stage", "case_id", "status", "result_bytes", "images", "tables", "crosschecks", "scale_bars", "missing_pixel_gaps", "hard_errors")
+            for k in (
+                "ok", "stage", "case_id", "status", "result_bytes", "images", "tables",
+                "crosschecks", "scale_bars", "missing_pixel_gaps", "next_action", "hard_errors",
+            )
             if k in payload
         }
         if isinstance(slim.get("hard_errors"), list):
@@ -132,6 +135,7 @@ def main(argv: list[str] | None = None) -> int:
             (agent_p and agent_p.is_file())
             or (work_dir / "agent_analysis.json").is_file()
             or (work_dir / "chart_draft.json").is_file()
+            or (work_dir / "figure_analysis_draft.json").is_file()
         )
         action = "finalize" if has_draft else "inspect"
 

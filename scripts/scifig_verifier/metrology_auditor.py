@@ -10,20 +10,24 @@ from typing import Any
 from .schema_types import (
     AxisAuditResult,
     CheckVerdict,
+    EpistemicLevel,
     ScaleBarRecord,
     canonicalize_unit_key,
     compare_physical_values,
     lookup_unit,
+    normalize_epistemic_level,
     normalize_figure_id,
     parse_error_bar_type,
     parse_number,
 )
 
 _CAUSAL_CLAIM_RE = re.compile(
-    r"(?:proves?\s+causation|definitively\s+proves?|proves?\s+that\s+.{1,40}\bcauses?\b|必然导致|确凿证明.{0,12}因果)",
+    r"(?:proves?\s+causation|causally\s+proves?|definitively\s+proves?|proves?\s+that\s+.{1,40}\bcauses?\b|"
+    r"establishes?\s+definitive\s+causality|必然导致|证明了?因果关系|确凿证明.{0,12}因果|完全证明.{0,12}因果)",
     re.I,
 )
 _CAUSAL_NEG_RE = re.compile(r"(?:does\s+not\s+prove|cannot\s+prove|not\s+prove|不代表|并非|不能证明|避免)", re.I)
+_INTERVENTION_EV_RE = re.compile(r"(?:randomiz|controlled\s+trial|intervention|knockout|ablati|对照实验|随机对照)", re.I)
 
 _QTY_UNIT_RE = re.compile(
     r"(?:(?<![0-9A-Za-z_])(-\d+(?:\.\d+)?)|(?<![0-9A-Za-z_.])(\d+(?:\.\d+)?))\s*"
@@ -91,6 +95,8 @@ _BILINGUAL_METRIC_CUES: dict[str, tuple[str, ...]] = {
     "slope": ("slope", "斜率"),
 }
 
+_NON_QUANT_FAMILIES = frozenset({"schematic", "photo", "photograph", "non_quantitative", "diagram", "apparatus"})
+
 
 def _ols_linear_fit(xs: list[float], ys: list[float]) -> tuple[float, float, float, float, float]:
     """Return (slope, intercept, r_squared, max_abs_residual, rmse)."""
@@ -112,10 +118,46 @@ def _ols_linear_fit(xs: list[float], ys: list[float]) -> tuple[float, float, flo
     return slope, intercept, r2, max_res, rmse
 
 
+def _compute_unit_and_diff_summary(
+    val_a: float | None,
+    unit_a: str,
+    val_b: float | None,
+    unit_b: str,
+) -> tuple[str, str]:
+    spec_a = lookup_unit(unit_a)
+    spec_b = lookup_unit(unit_b)
+    ka = canonicalize_unit_key(unit_a)
+    kb = canonicalize_unit_key(unit_b)
+
+    unit_check = "same_or_unparsed"
+    if ka and kb and ka != kb:
+        if spec_a is not None and spec_b is not None and spec_a.family == spec_b.family:
+            ratio = spec_a.scale_to_si / max(abs(spec_b.scale_to_si), 1e-30)
+            unit_check = f"same_family_ratio_{ratio:g}x"
+        else:
+            unit_check = f"unit_mismatch({unit_a} vs {unit_b})"
+    elif ka and kb:
+        unit_check = f"aligned({spec_a.canonical if spec_a else unit_a})"
+
+    diff_summary = ""
+    if val_a is not None and val_b is not None:
+        if spec_a is not None and spec_b is not None and spec_a.family == spec_b.family:
+            ba = val_a * spec_a.scale_to_si + spec_a.offset
+            bb = val_b * spec_b.scale_to_si + spec_b.offset
+            zero_fl = max(min(abs(spec_a.scale_to_si), abs(spec_b.scale_to_si)) * 1e-12, 1e-30)
+            rel_pct = abs(ba - bb) / max(abs(ba), abs(bb), zero_fl) * 100.0
+            diff_summary = f"si_rel={rel_pct:.2f}%"
+        else:
+            abs_d = abs(val_a - val_b)
+            rel_pct = abs_d / max(abs(val_b), 1e-12) * 100.0
+            diff_summary = f"abs={abs_d:.4g}, rel={rel_pct:.2f}%"
+    return unit_check, diff_summary
+
+
 def evaluate_axis_calibration(entry: dict[str, Any]) -> AxisAuditResult:
     """Fit pixel->data OLS model and detect linear-vs-log10 scale mislabeling."""
     fig_id = str(entry.get("figure_id") or "Figure ?").strip()
-    panel = str(entry.get("panel") or "main").strip()
+    panel = str(entry.get("panel") or entry.get("subfigure") or "main").strip()
     axis = str(entry.get("axis") or "y").strip().lower()
     scale_raw = str(entry.get("scale_type") or entry.get("type") or "linear").strip().lower()
     scale = "log10" if "log" in scale_raw else "linear"
@@ -125,8 +167,10 @@ def evaluate_axis_calibration(entry: dict[str, Any]) -> AxisAuditResult:
     pts: list[tuple[float, float]] = []
     for a in raw_anchors:
         if isinstance(a, dict):
-            px = parse_number(a.get("pixel"))
-            val = parse_number(a.get("value"))
+            px_raw = a.get("pixel") if a.get("pixel") is not None else a.get("px")
+            val_raw = a.get("value") if a.get("value") is not None else a.get("data_value")
+            px = parse_number(px_raw)
+            val = parse_number(val_raw)
             if px is not None and val is not None:
                 pts.append((px, val))
 
@@ -155,10 +199,13 @@ def evaluate_axis_calibration(entry: dict[str, Any]) -> AxisAuditResult:
         res.issues.append(f"HARD: {fig_id}({panel}) {axis}-axis calibration failed: {exc}")
         return res
 
+    span_decl = max(max(ys) - min(ys), 1e-12)
+    nrmse_decl = rmse / span_decl
     res.slope = round(slope, 8)
     res.intercept = round(intercept, 8)
     res.r_squared = round(r2, 6)
     res.max_residual = round(max_res, 6)
+    res.nrmse = round(nrmse_decl, 6)
 
     if scale == "log10":
         half_pct = (10.0 ** (abs(slope) * 0.5) - 1.0) * 100.0
@@ -173,16 +220,17 @@ def evaluate_axis_calibration(entry: dict[str, Any]) -> AxisAuditResult:
         alt_ys = [math.log10(v) for v in vs] if alt_scale == "log10" else vs
         try:
             _, _, alt_r2, _, alt_rmse = _ols_linear_fit(xs, alt_ys)
-            res.alt_scale_r_squared = round(alt_r2, 6)
-            span_decl = max(max(ys) - min(ys), 1e-12)
             span_alt = max(max(alt_ys) - min(alt_ys), 1e-12)
-            nrmse_decl = rmse / span_decl
             nrmse_alt = alt_rmse / span_alt
-            if alt_r2 >= 0.992 and r2 < 0.965 and nrmse_alt * 4.0 < nrmse_decl:
+            res.alt_scale_r_squared = round(alt_r2, 6)
+            res.alt_scale_nrmse = round(nrmse_alt, 6)
+            mismatch_r2 = alt_r2 >= 0.992 and r2 < 0.965 and nrmse_alt * 4.0 < nrmse_decl
+            mismatch_nrmse = nrmse_alt < 0.025 and nrmse_decl > max(0.10, nrmse_alt * 6.0)
+            if mismatch_r2 or mismatch_nrmse:
                 res.scale_mislabel_suspected = True
                 res.issues.append(
-                    f"HARD: {fig_id}({panel}) {axis}-axis declared '{scale}' (R2={r2:.4f}) "
-                    f"fits '{alt_scale}' far better (R2={alt_r2:.4f}); verify axis scale type."
+                    f"HARD: {fig_id}({panel}) {axis}-axis declared '{scale}' (R2={r2:.4f}, nrmse={nrmse_decl:.4f}) "
+                    f"fits '{alt_scale}' far better (R2={alt_r2:.4f}, nrmse={nrmse_alt:.4f}); verify axis scale type."
                 )
         except ValueError:
             pass
@@ -196,7 +244,11 @@ def audit_scale_bars(
     """Verify supplied and caption-stated scale bars without fabricating missing pixels."""
     hard_errors: list[str] = []
     gap_keys = {g["figure_key"] for g in inventory.get("missing_pixel_figure_gaps") or []}
-    img_by_key = {normalize_figure_id(im["filename"]): im for im in inventory.get("images") or []}
+    img_by_key = {
+        normalize_figure_id(im["filename"]): im
+        for im in inventory.get("images") or []
+        if im.get("status") != "empty_or_corrupt"
+    }
 
     records: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
@@ -251,7 +303,6 @@ def audit_scale_bars(
             rec.notes = "Labeled length preserved honestly without fabricated pixel measurement."
         records.append(rec.to_dict())
 
-    # Supplement caption-stated scale bars that agent did not explicitly copy
     for cap_sb in inventory.get("caption_scale_bars") or []:
         fkey = normalize_figure_id(cap_sb.get("figure_id", ""))
         if fkey not in seen_keys:
@@ -318,14 +369,12 @@ def snap_quote_to_corpus(quote: str, units: list[str], threshold: float = 0.85) 
     if len(nq) < 6:
         return None, 0.0
 
-    # Exact normalized substring lookup first
     for u in units:
         nu, pos = _norm_with_pos(u)
         hit = nu.find(nq)
         if hit >= 0 and (hit + len(nq) - 1) < len(pos):
             return u[pos[hit] : pos[hit + len(nq) - 1] + 1].strip(), 1.0
 
-    # Fuzzy sliding-window alignment combining SequenceMatcher and token overlap
     probe = nq[:140]
     win = len(probe)
     q_toks = _token_set(cleaned)
@@ -364,8 +413,9 @@ def _infer_header_unit(header: str) -> str:
     m_paren = re.search(r"[\(\[]([^\)\]]+)[\)\]]", header)
     if m_paren:
         cand = m_paren.group(1).strip()
-        if lookup_unit(cand) is not None:
-            return lookup_unit(cand).canonical  # type: ignore[union-attr]
+        us = lookup_unit(cand)
+        if us is not None:
+            return us.canonical
     for suffix, canon in _HEADER_UNIT_HINTS:
         if low.endswith("_" + suffix) or low.endswith(" " + suffix) or low.endswith("/" + suffix) or low == suffix:
             return canon
@@ -384,8 +434,7 @@ def _infer_header_unit(header: str) -> str:
 
 def _header_keywords(header: str) -> set[str]:
     stop = {"mv", "dec", "pct", "cm2", "mah", "ma", "nm", "um", "mm", "hr", "h", "v", "a", "g", "n", "inv", "au"}
-    toks = {t for t in re.findall(r"[a-z]{3,}", header.lower()) if t not in stop}
-    return toks
+    return {t for t in re.findall(r"[a-z]{3,}", header.lower()) if t not in stop}
 
 
 def _is_range_or_scalebar_hit(clause: str, match: re.Match[str], is_scalebar_col: bool) -> bool:
@@ -441,7 +490,6 @@ def synthesize_deterministic_crosschecks(inventory: dict[str, Any]) -> list[dict
                 continue
             ent_low = entity.lower()
 
-            # Rank all valid (clause, numeric_hit) candidates per column before selecting best match
             best_by_col: dict[int, tuple[float, dict[str, Any]]] = {}
 
             for pa in passages:
@@ -454,9 +502,7 @@ def synthesize_deterministic_crosschecks(inventory: dict[str, Any]) -> list[dict
                     txt,
                     flags=re.I,
                 )
-                matched_clauses = [cl for cl in clauses if ent_low in cl.lower()]
-                if not matched_clauses:
-                    matched_clauses = [txt]
+                matched_clauses = [cl for cl in clauses if ent_low in cl.lower()] or [txt]
 
                 for clause in matched_clauses:
                     ent_pos = clause.lower().find(ent_low)
@@ -495,13 +541,11 @@ def synthesize_deterministic_crosschecks(inventory: dict[str, Any]) -> list[dict
                             kw_score = _context_keyword_score(hkeys, hname, ctx_window)
                             if kw_score <= 0.0 and same_fam_cols > 1:
                                 continue
-                            # Guard against comparing distinct same-unit metrics (e.g. retention % vs Coulombic efficiency %, initial vs 100-cycle)
                             if kw_score <= 0.0 and (hkeys & {"coulombic", "efficiency", "faradaic", "retention"}):
                                 continue
                             if "initial" in hkeys and "initial" not in ctx_window and "初始" not in ctx_window:
                                 continue
 
-                            # Small tie-breaker favoring value agreement when two point measurements share unit+clause
                             tie_val = 0.0
                             if q_spec is not None and h_spec is not None:
                                 ba = q_val * q_spec.scale_to_si + q_spec.offset
@@ -513,7 +557,9 @@ def synthesize_deterministic_crosschecks(inventory: dict[str, Any]) -> list[dict
                             total_rank = kw_score + prox_bonus + (2.0 if hunit == q_unit else 1.0) + tie_val
                             prev = best_by_col.get(ci)
                             if prev is None or total_rank > prev[0]:
-                                verdict, note = compare_physical_values(q_val, q_unit, t_val, hunit or q_unit)
+                                eff_hunit = hunit or q_unit
+                                verdict, note = compare_physical_values(q_val, q_unit, t_val, eff_hunit)
+                                u_chk, d_sum = _compute_unit_and_diff_summary(q_val, q_unit, t_val, eff_hunit)
                                 best_by_col[ci] = (
                                     total_rank,
                                     {
@@ -523,7 +569,9 @@ def synthesize_deterministic_crosschecks(inventory: dict[str, Any]) -> list[dict
                                         "figure_unit": q_unit,
                                         "reference_locator": f"{tid} ({tb['source_file']}) R{ri}C{ci + 1}",
                                         "reference_value": t_val,
-                                        "reference_unit": hunit or q_unit,
+                                        "reference_unit": eff_hunit,
+                                        "unit_check": u_chk,
+                                        "diff_summary": d_sum,
                                         "verdict": verdict.value,
                                         "note": note,
                                     },
@@ -532,8 +580,7 @@ def synthesize_deterministic_crosschecks(inventory: dict[str, Any]) -> list[dict
             for ci in sorted(best_by_col):
                 cid_idx += 1
                 matched_cells.add((tid, ri, ci))
-                item = best_by_col[ci][1]
-                checks.append({"check_id": f"XC{cid_idx:02d}", **item})
+                checks.append({"check_id": f"XC{cid_idx:02d}", **best_by_col[ci][1]})
 
     # Error-bar semantics & caption-vs-table sample-size n consistency audit
     table_n_loc = ""
@@ -567,6 +614,8 @@ def synthesize_deterministic_crosschecks(inventory: dict[str, Any]) -> list[dict
                     "reference_locator": table_n_loc,
                     "reference_value": t_n_int,
                     "reference_unit": "replicates_n",
+                    "unit_check": "aligned(replicates_n)",
+                    "diff_summary": "abs=0, rel=0.00%" if n_match else f"abs={abs(int(cap_n) - t_n_int)}",
                     "verdict": CheckVerdict.CONSISTENT.value if n_match else CheckVerdict.DISCREPANCY.value,
                     "note": (
                         f"Caption/text replicate count (n={int(cap_n)}) matches table Replicates_n (n={t_n_int})."
@@ -594,6 +643,8 @@ def synthesize_deterministic_crosschecks(inventory: dict[str, Any]) -> list[dict
                     "reference_locator": table_n_loc or f"{cue['paragraph_id']} sample_n",
                     "reference_value": n_val if n_val is not None else "not_reported",
                     "reference_unit": "replicates_n",
+                    "unit_check": "semantic_audit",
+                    "diff_summary": "definition_missing",
                     "verdict": CheckVerdict.UNSPECIFIED_ERRORBAR.value,
                     "note": factor_note,
                 }
@@ -636,7 +687,9 @@ def synthesize_deterministic_crosschecks(inventory: dict[str, Any]) -> list[dict
                         "reference_locator": f"{tid} ({tb['source_file']}) R{ri}C{ci + 1}",
                         "reference_value": t_val,
                         "reference_unit": hunit,
-                        "verdict": "table_only_text_silent",
+                        "unit_check": f"table_only({hunit})",
+                        "diff_summary": "prose_silent",
+                        "verdict": CheckVerdict.TABLE_ONLY_SILENT.value,
                         "note": "Reported only in original table; manuscript prose is silent on this cell (100% table coverage).",
                     }
                 )
@@ -646,12 +699,116 @@ def synthesize_deterministic_crosschecks(inventory: dict[str, Any]) -> list[dict
     return checks
 
 
+def _normalize_reading_row(
+    raw: dict[str, Any],
+    fig_id: str,
+    panel: str,
+    default_x_var: str,
+    default_x_unit: str,
+    default_y_var: str,
+    default_y_unit: str,
+    default_eb: str,
+    default_n: Any,
+    cal_bound: str,
+    corpus_blob: str,
+    hard_errors: list[str],
+    autofix_notes: list[str],
+) -> dict[str, Any]:
+    rd = dict(raw)
+    x_val = rd.get("x_value") if rd.get("x_value") is not None else rd.get("x")
+    y_val = rd.get("y_value") if rd.get("y_value") is not None else rd.get("y")
+    src = str(rd.get("reading_source") or rd.get("fidelity") or "visual_estimate").strip().lower()
+    ubound = str(rd.get("uncertainty_bound") or rd.get("uncertainty") or "").strip()
+    if src in {"visual_estimate", "pixel_calibrated", "numeric_inference"} and not ubound:
+        ubound = cal_bound or "±5% visual tolerance"
+        autofix_notes.append(f"Filled missing uncertainty_bound on {fig_id}({panel}) reading.")
+    if src == "visual_estimate":
+        for fld_name, val_obj in (("x_value", x_val), ("y_value", y_val)):
+            raw_s = str(val_obj or "").strip()
+            if re.search(r"\.(\d{4,})$", raw_s) and raw_s not in corpus_blob:
+                hard_errors.append(
+                    f"VISUAL_FAKE_PRECISION: visual_estimate {fld_name}='{raw_s}' in {fig_id}({panel}) claims >=4 decimal places absent from source."
+                )
+
+    return {
+        "figure_id": fig_id,
+        "panel": str(rd.get("panel") or rd.get("subfigure") or panel),
+        "series": str(rd.get("series") or "primary"),
+        "x_var": str(rd.get("x_var") or default_x_var or "x"),
+        "x_value": x_val,
+        "x_unit": str(rd.get("x_unit") or default_x_unit or ""),
+        "y_var": str(rd.get("y_var") or default_y_var or "y"),
+        "y_value": y_val,
+        "y_unit": str(rd.get("y_unit") or default_y_unit or ""),
+        "error_bar_type": str(rd.get("error_bar_type") or default_eb),
+        "error_low": rd.get("error_low", ""),
+        "error_high": rd.get("error_high", ""),
+        "n": rd.get("n", default_n),
+        "sig_marker": str(rd.get("sig_marker") or rd.get("significance") or ""),
+        "reading_source": src,
+        "uncertainty_bound": ubound,
+        "epistemic_level": normalize_epistemic_level(rd.get("epistemic_level"), EpistemicLevel.DIRECTLY_READABLE),
+        "locator": str(rd.get("locator") or rd.get("reading_basis") or f"{fig_id}({panel})"),
+    }
+
+
+def _merge_honest_uncertainties(
+    draft_uncertainties: list[Any],
+    inventory: dict[str, Any],
+    auto_items: list[dict[str, Any]],
+    audited_checks: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = [dict(u) for u in draft_uncertainties if isinstance(u, dict)]
+    seen = {
+        (str(u.get("kind") or "").lower(), normalize_figure_id(str(u.get("item") or "")))
+        for u in merged
+    }
+
+    def _add_once(kind: str, item: str, detail: str) -> None:
+        sig = (kind.lower(), normalize_figure_id(item))
+        if sig not in seen:
+            seen.add(sig)
+            merged.append({"kind": kind, "item": item, "detail": detail})
+
+    for g in inventory.get("missing_pixel_figure_gaps") or []:
+        _add_once(
+            "pixel_not_supplied",
+            str(g.get("figure_id") or "Figure ?"),
+            f"{g.get('figure_id')} referenced in {', '.join(g.get('mentioned_in') or [])} has no supplied pixels; listed honestly without fabricating values.",
+        )
+    for im in inventory.get("images") or []:
+        if im.get("status") == "empty_or_corrupt":
+            _add_once(
+                "corrupt_or_unreadable_image",
+                str(im.get("rel_path") or im.get("filename") or "image"),
+                f"Supplied image failed decode ({', '.join(im.get('quality_flags') or ['empty_or_corrupt'])}); pixel readings withheld.",
+            )
+    for spdf in inventory.get("scanned_pdfs") or []:
+        _add_once(
+            "scanned_pdf_low_text",
+            str(spdf),
+            "PDF contains minimal or no extractable text layer; verify with OCR/render tools before inferring missing prose.",
+        )
+    for au in auto_items:
+        _add_once(str(au["kind"]), str(au["item"]), str(au["detail"]))
+    for xc in audited_checks:
+        if xc.get("verdict") in {"discrepancy", "unit_mismatch", "source_conflict"}:
+            _add_once(
+                "source_conflict",
+                str(xc.get("variable") or xc.get("check_id") or "crosscheck"),
+                f"{xc.get('figure_locator')}={xc.get('figure_value')} {xc.get('figure_unit')} vs "
+                f"{xc.get('reference_locator')}={xc.get('reference_value')} {xc.get('reference_unit')} preserved side-by-side.",
+            )
+    return merged
+
+
 def run_full_draft_audit(draft: dict[str, Any], inventory: dict[str, Any]) -> dict[str, Any]:
-    """Non-destructively snap near-verbatim quotes, fill absent bounds, and run deterministic audits."""
+    """Non-destructively snap near-verbatim quotes, fill absent bounds, adopt aliases, and run audits."""
     clean_draft = dict(draft)
     hard_errors: list[str] = []
     warnings: list[str] = []
     autofix_notes: list[str] = []
+    auto_uncertainties: list[dict[str, Any]] = []
 
     gap_keys = {g["figure_key"] for g in inventory.get("missing_pixel_figure_gaps") or []}
     units = _build_searchable_units(inventory)
@@ -691,6 +848,7 @@ def run_full_draft_audit(draft: dict[str, Any], inventory: dict[str, Any]) -> di
         if c.get("explicitly_unspecified")
     }
     reconstructed_rows: list[dict[str, Any]] = []
+    seen_row_sigs: set[tuple[str, str, str, str, str]] = set()
     new_figs: list[dict[str, Any]] = []
 
     for fe in clean_draft.get("figure_elements") or []:
@@ -698,10 +856,18 @@ def run_full_draft_audit(draft: dict[str, Any], inventory: dict[str, Any]) -> di
             continue
         fe_copy = dict(fe)
         fig_id = str(fe_copy.get("figure_id") or "Figure ?").strip()
+        panel = str(fe_copy.get("panel") or fe_copy.get("subfigure") or "main").strip()
+        fe_copy["panel"] = panel
         fkey = normalize_figure_id(fig_id)
+        chart_family = str(fe_copy.get("chart_family") or "").strip().lower()
 
-        eb_norm = parse_error_bar_type(fe_copy.get("error_bar_definition")).value
-        if fkey in unspec_figs and eb_norm in {"SD", "SEM", "95% CI", "IQR"}:
+        raw_eb = (
+            fe_copy.get("error_bar_definition")
+            or fe_copy.get("error_bars")
+            or fe_copy.get("error_bars_and_significance")
+        )
+        eb_norm = "not_applicable" if (chart_family in _NON_QUANT_FAMILIES and not raw_eb) else parse_error_bar_type(raw_eb).value
+        if fkey in unspec_figs and eb_norm in {"SD", "SEM", "SE", "95% CI", "IQR", "MAD"}:
             hard_errors.append(
                 f"ERROR_BAR_DEFINITION_FABRICATED: {fig_id} explicitly leaves error-bar type unspecified in source; cannot assert '{eb_norm}'."
             )
@@ -709,6 +875,17 @@ def run_full_draft_audit(draft: dict[str, Any], inventory: dict[str, Any]) -> di
         if fe_copy.get("sample_size_n") in (None, ""):
             fe_copy["sample_size_n"] = "not_reported"
 
+        if eb_norm == "unspecified" and fkey not in gap_keys and chart_family not in _NON_QUANT_FAMILIES:
+            auto_uncertainties.append(
+                {
+                    "kind": "error_bar_definition_unspecified",
+                    "item": f"{fig_id}({panel})",
+                    "detail": "Error-bar definition (SD vs SEM vs 95% CI vs IQR) is not explicitly specified; reported honestly as unspecified.",
+                }
+            )
+
+        ax_x = fe_copy.get("axis_x") if isinstance(fe_copy.get("axis_x"), dict) else {}
+        ax_y = fe_copy.get("axis_y") if isinstance(fe_copy.get("axis_y"), dict) else {}
         raw_readings = fe_copy.get("readings") or []
         if fkey in gap_keys and raw_readings:
             hard_errors.append(
@@ -720,27 +897,63 @@ def run_full_draft_audit(draft: dict[str, Any], inventory: dict[str, Any]) -> di
             for rd in raw_readings:
                 if not isinstance(rd, dict):
                     continue
-                rd2 = dict(rd)
-                src = str(rd2.get("reading_source") or "visual_estimate").strip().lower()
-                rd2["reading_source"] = src
-                if src in {"visual_estimate", "pixel_calibrated"} and not str(rd2.get("uncertainty_bound") or "").strip():
-                    rd2["uncertainty_bound"] = cal_bound_by_fig.get(fkey) or "±5% visual tolerance"
-                    autofix_notes.append(f"Filled missing uncertainty_bound on {fig_id} reading.")
-                if src == "visual_estimate":
-                    for vk in ("x_value", "y_value"):
-                        raw_s = str(rd2.get(vk) or "")
-                        m_dec = re.search(r"\.(\d{4,})$", raw_s)
-                        if m_dec and raw_s not in corpus_blob:
-                            hard_errors.append(
-                                f"VISUAL_FAKE_PRECISION: visual_estimate '{raw_s}' in {fig_id} claims >=4 decimal places absent from source."
-                            )
-                fixed_readings.append(rd2)
-                reconstructed_rows.append({"figure_id": fig_id, "panel": fe_copy.get("panel", "main"), **rd2})
+                norm_row = _normalize_reading_row(
+                    raw=rd,
+                    fig_id=fig_id,
+                    panel=panel,
+                    default_x_var=str(ax_x.get("label") or "x"),
+                    default_x_unit=str(ax_x.get("unit") or ""),
+                    default_y_var=str(ax_y.get("label") or "y"),
+                    default_y_unit=str(ax_y.get("unit") or ""),
+                    default_eb=eb_norm,
+                    default_n=fe_copy["sample_size_n"],
+                    cal_bound=cal_bound_by_fig.get(fkey, ""),
+                    corpus_blob=corpus_blob,
+                    hard_errors=hard_errors,
+                    autofix_notes=autofix_notes,
+                )
+                fixed_readings.append(norm_row)
+                sig = (norm_row["figure_id"], norm_row["panel"], norm_row["series"], str(norm_row["x_value"]), str(norm_row["y_value"]))
+                if sig not in seen_row_sigs:
+                    seen_row_sigs.add(sig)
+                    reconstructed_rows.append(norm_row)
             fe_copy["readings"] = fixed_readings
         new_figs.append(fe_copy)
     clean_draft["figure_elements"] = new_figs
 
-    # 4. Quantitative cross-checks audit (and merge deterministic error-bar/table findings if none provided)
+    # 3b. Top-level draft["reconstructed_data"] adoption (anchor alias parity)
+    for rd in clean_draft.get("reconstructed_data") or []:
+        if not isinstance(rd, dict):
+            continue
+        fig_id = str(rd.get("figure_id") or "Figure 1").strip()
+        panel = str(rd.get("panel") or rd.get("subfigure") or "main").strip()
+        fkey = normalize_figure_id(fig_id)
+        if fkey in gap_keys:
+            hard_errors.append(
+                f"MISSING_PIXEL_FABRICATION: reconstructed_data supplies reading for missing-pixel {fig_id}."
+            )
+            continue
+        norm_row = _normalize_reading_row(
+            raw=rd,
+            fig_id=fig_id,
+            panel=panel,
+            default_x_var=str(rd.get("x_var") or "x"),
+            default_x_unit=str(rd.get("x_unit") or ""),
+            default_y_var=str(rd.get("y_var") or "y"),
+            default_y_unit=str(rd.get("y_unit") or ""),
+            default_eb=parse_error_bar_type(rd.get("error_bar_type")).value,
+            default_n=rd.get("n", "not_reported"),
+            cal_bound=cal_bound_by_fig.get(fkey, ""),
+            corpus_blob=corpus_blob,
+            hard_errors=hard_errors,
+            autofix_notes=autofix_notes,
+        )
+        sig = (norm_row["figure_id"], norm_row["panel"], norm_row["series"], str(norm_row["x_value"]), str(norm_row["y_value"]))
+        if sig not in seen_row_sigs:
+            seen_row_sigs.add(sig)
+            reconstructed_rows.append(norm_row)
+
+    # 4. Quantitative cross-checks audit
     raw_checks = clean_draft.get("crosschecks") or []
     audited_checks: list[dict[str, Any]] = []
     for idx, xc in enumerate(raw_checks, start=1):
@@ -753,6 +966,11 @@ def run_full_draft_audit(draft: dict[str, Any], inventory: dict[str, Any]) -> di
         u_fig = str(xc2.get("figure_unit") or "").strip()
         u_ref = str(xc2.get("reference_unit") or "").strip()
         declared = str(xc2.get("verdict") or "").strip().lower()
+
+        u_chk, d_sum = _compute_unit_and_diff_summary(v_fig, u_fig, v_ref, u_ref)
+        xc2.setdefault("unit_check", u_chk)
+        if not xc2.get("diff_summary"):
+            xc2["diff_summary"] = d_sum
 
         if v_fig is not None and v_ref is not None:
             comp_v, comp_note = compare_physical_values(v_fig, u_fig, v_ref, u_ref)
@@ -783,10 +1001,12 @@ def run_full_draft_audit(draft: dict[str, Any], inventory: dict[str, Any]) -> di
             if fid == "verbatim" and quote:
                 snapped, score = snap_quote_to_corpus(quote, units, threshold=0.85)
                 if snapped is not None:
+                    ev2["quote_verified"] = True
                     if snapped != quote:
                         ev2["quote"] = snapped
                         autofix_notes.append(f"Snapped near-verbatim quote ({score:.2f}) in {owner}.")
                 else:
+                    ev2["quote_verified"] = False
                     hard_errors.append(
                         f"UNVERIFIED_VERBATIM_QUOTE ({owner}, sim={score:.2f}): '{quote[:80]}' not found in /input corpus."
                     )
@@ -799,6 +1019,8 @@ def run_full_draft_audit(draft: dict[str, Any], inventory: dict[str, Any]) -> di
         for idx, item in enumerate(items):
             if isinstance(item, dict):
                 ic = dict(item)
+                if "epistemic_level" in ic:
+                    ic["epistemic_level"] = normalize_epistemic_level(ic.get("epistemic_level"))
                 if "evidence" in ic:
                     ic["evidence"] = _audit_ev_list(ic["evidence"], f"{key}[{idx}]")
                 updated_items.append(ic)
@@ -807,22 +1029,33 @@ def run_full_draft_audit(draft: dict[str, Any], inventory: dict[str, Any]) -> di
     if isinstance(clean_draft.get("evidence"), list):
         clean_draft["evidence"] = _audit_ev_list(clean_draft["evidence"], "evidence")
 
-    # 6. Anti-causal over-extrapolation audit
-    texts_to_check: list[tuple[str, str]] = []
+    # 6. Anti-causal over-extrapolation audit (allowing explicit interventional verbatim evidence)
+    texts_to_check: list[tuple[str, str, str]] = []
     if isinstance(clean_draft.get("deliverable"), str):
-        texts_to_check.append(("deliverable", clean_draft["deliverable"]))
+        texts_to_check.append(("deliverable", clean_draft["deliverable"], ""))
     for idx, cl in enumerate(clean_draft.get("claims") or []):
         if isinstance(cl, dict):
-            texts_to_check.append((f"claims[{idx}]", str(cl.get("text") or "")))
+            ev_blob = " ".join(str(e.get("quote") or "") for e in cl.get("evidence") or [] if isinstance(e, dict))
+            texts_to_check.append((f"claims[{idx}]", str(cl.get("text") or ""), ev_blob))
     for idx, ans in enumerate(clean_draft.get("answers") or []):
         if isinstance(ans, dict):
-            texts_to_check.append((f"answers[{idx}]", str(ans.get("answer") or "")))
+            ev_blob = " ".join(str(e.get("quote") or "") for e in ans.get("evidence") or [] if isinstance(e, dict))
+            texts_to_check.append((f"answers[{idx}]", str(ans.get("answer") or ""), ev_blob))
 
-    for loc, txt in texts_to_check:
+    for loc, txt, ev_blob in texts_to_check:
         if _CAUSAL_CLAIM_RE.search(txt) and not _CAUSAL_NEG_RE.search(txt):
-            hard_errors.append(
-                f"CAUSAL_OVEREXTRAPOLATION in {loc}: avoid claiming visual correlation proves causation."
-            )
+            if not _INTERVENTION_EV_RE.search(ev_blob):
+                hard_errors.append(
+                    f"CAUSAL_OVEREXTRAPOLATION in {loc}: avoid claiming visual correlation proves causation."
+                )
+
+    # 7. Merge missing-pixel gaps, unspecified error bars, corrupt images, and conflicts into uncertainties
+    clean_draft["uncertainties"] = _merge_honest_uncertainties(
+        clean_draft.get("uncertainties") or [],
+        inventory,
+        auto_uncertainties,
+        audited_checks,
+    )
 
     return {
         "ok": len(hard_errors) == 0,

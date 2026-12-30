@@ -20,9 +20,14 @@ from .metrology_auditor import (
     snap_quote_to_corpus,
     synthesize_deterministic_crosschecks,
 )
-from .schema_types import CheckVerdict, compare_physical_values, normalize_figure_id
+from .schema_types import (
+    CheckVerdict,
+    compare_physical_values,
+    normalize_figure_id,
+    parse_output_contract,
+)
 
-RESULT_BYTE_BUDGET = 19500
+RESULT_BYTE_BUDGET = 18500
 _PROTECTED_CORE_KEYS = frozenset(
     {"case_id", "status", "result", "claims", "evidence", "uncertainties", "answers"}
 )
@@ -34,7 +39,6 @@ def _trim_verbatim_quote(text: str, max_chars: int = 190) -> str:
     if len(s) <= max_chars:
         return s
     half = max(24, max_chars // 2)
-    # Prefer sentence or clause boundary first
     for delim, keep_len in (("。", 1), ("；", 1), (". ", 1), ("; ", 1), ("，", 0), (", ", 0)):
         idx = s.rfind(delim, half, max_chars)
         if idx >= half:
@@ -42,7 +46,6 @@ def _trim_verbatim_quote(text: str, max_chars: int = 190) -> str:
             if cand:
                 return cand
     cut = max_chars
-    # Avoid splitting inside an ASCII alphanumeric token
     if cut < len(s) and s[cut - 1].isascii() and s[cut - 1].isalnum() and s[cut].isascii() and s[cut].isalnum():
         ws = s.rfind(" ", max(12, max_chars // 3), cut)
         if ws > 0:
@@ -76,15 +79,39 @@ def _write_csv(path: Path, headers: list[str], rows: list[list[Any]]) -> None:
             writer.writerow(["" if v is None else str(v) for v in row])
 
 
+def _get_contract_parts(inventory: dict[str, Any]) -> tuple[dict[str, Any], list[str], list[str]]:
+    meta = inventory.get("case_meta") or {}
+    if isinstance(meta.get("output_contract_map"), dict) and isinstance(meta.get("output_contract_keys"), list):
+        return (
+            meta["output_contract_map"],
+            list(meta["output_contract_keys"]),
+            list(meta.get("allowed_statuses") or []),
+        )
+    return parse_output_contract(meta.get("output_contract"))
+
+
+def _order_root_keys_byte0(payload: dict[str, Any], contract_keys: list[str]) -> dict[str, Any]:
+    """Place case_id, status, and all declared output_contract keys FIRST at Byte 0."""
+    ordered: dict[str, Any] = {}
+    for k in ("case_id", "status", *contract_keys):
+        if k in payload and k not in ordered:
+            ordered[k] = payload[k]
+    for k, v in payload.items():
+        if k not in ordered:
+            ordered[k] = v
+    return ordered
+
+
 def write_stage1_brief(inventory: dict[str, Any], work_dir: Path) -> Path:
-    """Emit compact <=5.5 KB Markdown brief for fast single-pass reasoning."""
+    """Emit compact <=5.4 KB Markdown brief for fast single-pass reasoning."""
     work_dir.mkdir(parents=True, exist_ok=True)
     meta = inventory.get("case_meta") or {}
-    contract = meta.get("output_contract") or {}
+    _, ordered_keys, allowed_statuses = _get_contract_parts(inventory)
     lines: list[str] = [
         f"# Stage-1 Asset & Corpus Brief (`{meta.get('case_id', 'unknown')}`)",
         "",
-        f"- **Contract Root Keys**: `{', '.join(contract.keys()) if isinstance(contract, dict) else 'none'}`",
+        f"- **Contract Root Keys ({len(ordered_keys)})**: `{', '.join(ordered_keys) if ordered_keys else 'none'}`",
+        f"- **Allowed Statuses**: `{', '.join(allowed_statuses) if allowed_statuses else 'answered | partial | insufficient_evidence | input_error'}`",
         f"- **Supplied Images**: {len(inventory.get('images') or [])} | **Extracted Tables**: {len(inventory.get('tables') or [])} | **Passages**: {len(inventory.get('passages') or [])}",
     ]
     if meta.get("task_instruction"):
@@ -96,13 +123,22 @@ def write_stage1_brief(inventory: dict[str, Any], work_dir: Path) -> Path:
         lines.append("- None supplied in `/input/` (text/table-only case).")
     for im in imgs:
         lines.append(
-            f"- `{im['rel_path']}` ({im['format_name']} {im['width']}x{im['height']}, "
+            f"- `{im['rel_path']}` (status=`{im.get('status', 'ok')}`, {im['format_name']} {im['width']}x{im['height']}, "
             f"box={im['plot_box_hint']}, colors={im['dominant_colors'][:5]}, panel={im['subpanel_hint']})"
         )
+        if im.get("margin_ink"):
+            mi = im["margin_ink"]
+            lines.append(f"  - Margin ink px: left={mi.get('left', 0)}, right={mi.get('right', 0)}, top={mi.get('top', 0)}, bottom={mi.get('bottom', 0)}")
         if im.get("tiff_scale"):
             lines.append(f"  - TIFF physical scale: `{im['tiff_scale']}`")
+        if im.get("scalebar_candidates"):
+            sbs = ", ".join(f"{c['pixel_length']}px@y={c['y_px']}({c['polarity']})" for c in im["scalebar_candidates"])
+            lines.append(f"  - Scale-bar line candidates: {sbs}")
         if im.get("svg_text_hints"):
             lines.append(f"  - SVG labels: {', '.join(im['svg_text_hints'][:14])}")
+        if im.get("ocr_ticks"):
+            t_str = ", ".join(f"{t['text']}@({t['center'][0]},{t['center'][1]}:{t['zone']})" for t in im["ocr_ticks"][:10])
+            lines.append(f"  - OCR axis ticks: {t_str}")
         if im.get("ocr_tokens"):
             lines.append(f"  - OCR cues: {', '.join(im['ocr_tokens'][:14])}")
         if im.get("quality_flags"):
@@ -130,13 +166,13 @@ def write_stage1_brief(inventory: dict[str, Any], work_dir: Path) -> Path:
 
     lines.append("\n## 4. Extracted Tables")
     for tb in inventory.get("tables") or []:
-        lines.append(f"- `{tb['table_id']}` (`{tb['source_file']}`, {tb['source_format']}, {len(tb['rows'])} rows): {' | '.join(tb['headers'])}")
+        lines.append(f"- `{tb['table_id']}` (`{tb['source_file']}`, {tb['source_format']}, {len(tb['rows'])} rows): {' | '.join(tb['headers'][:10])}")
         for ri, row in enumerate(tb["rows"][:4], start=1):
-            lines.append(f"  - R{ri}: {' | '.join(row)}")
+            lines.append(f"  - R{ri}: {' | '.join(row[:10])}")
 
     lines.append("\n## 5. Verbatim Passages Index")
     for pa in (inventory.get("passages") or [])[:16]:
-        snippet = pa["text"][:240]
+        snippet = pa["text"][:220]
         lines.append(f"- **[{pa['paragraph_id']}]** (`{pa['source_file']}`): {snippet}")
 
     brief_txt = "\n".join(lines).strip() + "\n"
@@ -160,6 +196,8 @@ def synthesize_standalone_draft(inventory: dict[str, Any]) -> dict[str, Any]:
 
     figure_elements: list[dict[str, Any]] = []
     for idx, im in enumerate(images, start=1):
+        if im.get("status") == "empty_or_corrupt":
+            continue
         fkey = normalize_figure_id(im["filename"])
         fig_label = f"Figure {fkey[3:].upper()}" if fkey.startswith("fig") else f"Figure {idx}"
         eb_info = eb_by_fig.get(fkey) or (eb_cues[0] if len(images) == 1 and eb_cues else {})
@@ -201,6 +239,7 @@ def synthesize_standalone_draft(inventory: dict[str, Any]) -> dict[str, Any]:
             {
                 "text": f"已完整抽取原始表格 {tb['table_id']}（{tb['source_file']}，共 {len(tb['rows'])} 行，列：{', '.join(tb['headers'])}）。",
                 "kind": "reported",
+                "epistemic_level": "directly_readable",
                 "evidence": [ev_obj],
             }
         )
@@ -209,7 +248,6 @@ def synthesize_standalone_draft(inventory: dict[str, Any]) -> dict[str, Any]:
     for xc in crosschecks:
         if xc.get("verdict") == "table_only_text_silent":
             continue
-        # Link back to exact verbatim passage if figure_locator starts with Pnnn
         ev_list: list[dict[str, Any]] = []
         loc = str(xc.get("figure_locator") or "")
         for pa in passages:
@@ -231,6 +269,7 @@ def synthesize_standalone_draft(inventory: dict[str, Any]) -> dict[str, Any]:
                     f"判定={xc['verdict']}（{xc['note']}）。"
                 ),
                 "kind": "reported",
+                "epistemic_level": "directly_readable",
                 "evidence": ev_list,
             }
         )
@@ -243,6 +282,7 @@ def synthesize_standalone_draft(inventory: dict[str, Any]) -> dict[str, Any]:
             {
                 "text": f"原表独有且正文未述指标覆盖核查（table_only_text_silent，共 {len(silent_table_xcs)} 项）：{preview_vars}。",
                 "kind": "reported",
+                "epistemic_level": "directly_readable",
                 "evidence": evidence[:1],
             }
         )
@@ -284,9 +324,8 @@ def synthesize_standalone_draft(inventory: dict[str, Any]) -> dict[str, Any]:
             "quote": _trim_verbatim_quote(first_p["text"], 190),
         }
         evidence.append(ev0)
-        claims.append({"text": f"已索引输入材料段落 {first_p['paragraph_id']} 并建立可核验定位。", "kind": "reported", "evidence": [ev0]})
+        claims.append({"text": f"已索引输入材料段落 {first_p['paragraph_id']} 并建立可核验定位。", "kind": "reported", "epistemic_level": "directly_readable", "evidence": [ev0]})
 
-    # Compose concise Chinese summary deliverable
     summary_parts = [
         f"本次确定性解析共扫描 {len(images)} 张实供图像、{len(tables)} 张原始数据表与 {len(passages)} 段正文语料。",
         f"共完成 {len(crosschecks)} 项图-文-表定量及统计语义交叉核验，识别 {len(cap_sbs)} 项比例尺记录与 {len(gaps)} 项未供像素图注缺口。",
@@ -310,61 +349,110 @@ def synthesize_standalone_draft(inventory: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _resolve_status(inventory: dict[str, Any], audit: dict[str, Any]) -> str:
-    meta = inventory.get("case_meta") or {}
-    contract = meta.get("output_contract") if isinstance(meta.get("output_contract"), dict) else {}
-    status_hint = str(contract.get("status") or "").lower()
+def _resolve_status(
+    inventory: dict[str, Any],
+    audit: dict[str, Any],
+    stage_partial: bool = False,
+) -> tuple[str, str]:
+    contract_map, _, allowed_list = _get_contract_parts(inventory)
+    status_hint = str(contract_map.get("status") or "").lower()
+    allowed_low = {s.lower(): s for s in allowed_list}
 
-    has_materials = bool(inventory.get("images") or inventory.get("tables") or inventory.get("passages"))
+    def _pick(prefs: tuple[str, ...], fallback: str) -> str:
+        if allowed_low:
+            for cand in prefs:
+                if cand in allowed_low:
+                    return allowed_low[cand]
+            return allowed_list[0]
+        for cand in prefs:
+            if cand in status_hint:
+                return cand
+        return fallback
+
+    imgs = inventory.get("images") or []
+    valid_imgs = [im for im in imgs if im.get("status") != "empty_or_corrupt"]
+    has_materials = bool(valid_imgs or inventory.get("tables") or inventory.get("passages"))
+
     if inventory.get("case_error") and not has_materials:
-        if "missing_input" in status_hint:
-            return "missing_input"
-        return "input_error"
+        return _pick(("input_error", "missing_input", "insufficient_evidence", "partial"), "input_error"), str(
+            inventory.get("case_error") or "Input case.json missing or invalid."
+        )
 
     if not has_materials:
-        if "insufficient_evidence" in status_hint:
-            return "insufficient_evidence"
-        if "missing_input" in status_hint:
-            return "missing_input"
-        return "insufficient_evidence"
+        return _pick(("insufficient_evidence", "missing_input", "input_error", "partial"), "insufficient_evidence"), (
+            "No readable figure images, original tables, or text passages were provided."
+        )
 
-    # Normal solvable input: NEVER default to 'partial' unless unresolved hard errors remain
-    if not audit.get("ok") and "partial" in status_hint:
-        return "partial"
-    for positive in ("answered", "completed", "complete", "success", "ok"):
-        if positive in status_hint:
-            return positive
-    return "answered"
+    if stage_partial:
+        return _pick(("partial",), "partial"), (
+            "Stage-1 mechanical asset scan completed; awaiting agent visual analysis in /app/work/agent_analysis.json and Stage-4 finalize."
+        )
+
+    if not audit.get("ok"):
+        first_err = str((audit.get("hard_errors") or ["verification failed"])[0])[:140]
+        return _pick(("partial", "failed"), "partial"), f"Unresolved audit check(s): {first_err}"
+
+    if imgs and not valid_imgs:
+        return _pick(("partial",), "partial"), (
+            "All supplied image file(s) failed decode or were 0 bytes; only table/text portions were analyzed."
+        )
+
+    req_st = str((audit.get("draft") or {}).get("requested_status") or "").strip().lower()
+    if req_st == "partial":
+        return _pick(("partial",), "partial"), str(
+            (audit.get("draft") or {}).get("status_reason") or "Partial deliverable honestly declared by agent."
+        )
+
+    return _pick(("answered", "completed", "complete", "success", "ok"), "answered"), (
+        "All supplied figure images, original tables, calibrations, statistical semantics, and verbatim quotes verified."
+    )
 
 
 def _render_report_md(
     inventory: dict[str, Any],
     audit: dict[str, Any],
     status: str,
+    status_reason: str,
 ) -> str:
     meta = inventory.get("case_meta") or {}
     draft = audit["draft"]
     lines: list[str] = [
         f"# 科研图表解析与定量交叉核验报告（{meta.get('case_id', 'unknown')}）",
         "",
-        f"- **运行状态**：`{status}`",
+        f"- **运行状态**：`{status}` — {status_reason}",
         f"- **实供图像**：{len(inventory.get('images') or [])} 张 | **原始表格**：{len(inventory.get('tables') or [])} 张 | **正文段落**：{len(inventory.get('passages') or [])} 段",
         f"- **审计结论**：`ok={audit['ok']}`（hard_errors={len(audit['hard_errors'])}, autofix={len(audit['autofix_notes'])}）",
         "",
         "## 1. 综合解析摘要",
         str(draft.get("deliverable") or "已完成输入材料盘点与交叉核验。"),
         "",
-        "## 2. 图表元素与误差棒统计语义",
+        "## 2. 图表元素、重建读数与误差棒统计语义",
     ]
     figs = draft.get("figure_elements") or []
     if not figs:
         lines.append("- 本案无实供像素图像可供直接读数（已按 v2 口径登记缺像素图注）。")
     for fe in figs:
+        ax_x = fe.get("axis_x") if isinstance(fe.get("axis_x"), dict) else {}
+        ax_y = fe.get("axis_y") if isinstance(fe.get("axis_y"), dict) else {}
         lines.append(
             f"- **{fe.get('figure_id')} ({fe.get('panel', 'main')})** | 来源：`{fe.get('source_image', 'n/a')}` | "
+            f"X=`{ax_x.get('label', 'n/a')}`({ax_x.get('type', 'n/a')}, {ax_x.get('unit', 'n/a')}) | "
+            f"Y=`{ax_y.get('label', 'n/a')}`({ax_y.get('type', 'n/a')}, {ax_y.get('unit', 'n/a')}) | "
             f"误差棒定义：`{fe.get('error_bar_definition', 'unspecified')}` | 样本量 n：`{fe.get('sample_size_n', 'not_reported')}` | "
             f"显著性：`{fe.get('significance_markers', 'not_reported')}`"
         )
+
+    rec_rows = audit.get("reconstructed_rows") or []
+    if rec_rows:
+        lines.append("\n| 图/子图 | 系列 | X 值 | Y 值 | 误差棒 | n | 来源口径 | 误差界 | 定位 |")
+        lines.append("|---|---|---|---|---|---:|---|---|---|")
+        for r in rec_rows[:40]:
+            lines.append(
+                f"| {r.get('figure_id')}({r.get('panel', 'main')}) | {r.get('series', '')} | "
+                f"{r.get('x_value', '')} {r.get('x_unit', '')} | {r.get('y_value', '')} {r.get('y_unit', '')} | "
+                f"{r.get('error_bar_type', 'unspecified')} | {r.get('n', 'not_reported')} | "
+                f"{r.get('reading_source', '')} | {r.get('uncertainty_bound', '')} | {r.get('locator', '')} |"
+            )
 
     lines.append("\n## 3. 坐标轴标定与显微比例尺")
     cals = audit.get("axis_calibrations") or []
@@ -392,13 +480,13 @@ def _render_report_md(
     lines.append("\n## 4. 图-文-表定量与统计语义交叉核验")
     xcs = audit.get("crosschecks") or []
     if xcs:
-        lines.append("| 编号 | 变量 | 图/文口径 | 原表口径 | 判定 | 说明 |")
-        lines.append("|---|---|---|---|---|---|")
+        lines.append("| 编号 | 变量 | 图/文口径 | 原表口径 | 量纲/差值 | 判定 | 说明 |")
+        lines.append("|---|---|---|---|---|---|---|")
         for xc in xcs:
             lines.append(
                 f"| {xc.get('check_id')} | {xc.get('variable')} | {xc.get('figure_value')} {xc.get('figure_unit')} ({xc.get('figure_locator')}) | "
                 f"{xc.get('reference_value')} {xc.get('reference_unit')} ({xc.get('reference_locator')}) | "
-                f"`{xc.get('verdict')}` | {xc.get('note', '')} |"
+                f"{xc.get('unit_check', '')}; {xc.get('diff_summary', '')} | `{xc.get('verdict')}` | {xc.get('note', '')} |"
             )
     else:
         lines.append("- 无共享变量交叉核验记录。")
@@ -456,7 +544,6 @@ def _render_report_md(
         if isinstance(u, dict):
             lines.append(f"- **[{u.get('kind', 'boundary')}]** {u.get('item', '')}: {u.get('detail', '')}")
 
-    # Explicitly document text-cited caption attributes for missing-pixel figures without fabricating pixels
     gaps = inventory.get("missing_pixel_figure_gaps") or []
     if gaps:
         pass_by_id = {pa["paragraph_id"]: pa for pa in inventory.get("passages") or []}
@@ -518,22 +605,23 @@ def _shrink_recursive(
     return obj
 
 
-def _compact_result_to_budget(result_obj: dict[str, Any], required_keys: set[str]) -> tuple[dict[str, Any], bool]:
-    """Deterministically compact result.json <= RESULT_BYTE_BUDGET while preserving 100% of required keys & peak readings."""
-    if _json_utf8_len(result_obj, compact=False) <= RESULT_BYTE_BUDGET:
-        return result_obj, False
-    if _json_utf8_len(result_obj, compact=True) <= RESULT_BYTE_BUDGET:
-        return result_obj, True
+def _compact_result_to_budget(result_obj: dict[str, Any], contract_keys: list[str]) -> tuple[dict[str, Any], bool]:
+    """Deterministically compact result.json <= RESULT_BYTE_BUDGET while preserving Byte-0 contract keys & peak readings."""
+    ordered = _order_root_keys_byte0(result_obj, contract_keys)
+    if _json_utf8_len(ordered, compact=False) <= RESULT_BYTE_BUDGET:
+        return ordered, False
+    if _json_utf8_len(ordered, compact=True) <= RESULT_BYTE_BUDGET:
+        return ordered, True
 
-    trimmed = json.loads(json.dumps(result_obj, ensure_ascii=False))
-    protected = set(required_keys) | {"case_id", "status"}
+    trimmed = json.loads(json.dumps(ordered, ensure_ascii=False))
+    protected = set(contract_keys) | {"case_id", "status"}
 
     # Stage A: Drop non-required root keys & heavy inline table rows; preserve up to 4 peak readings
     for rk in list(trimmed.keys()):
         if rk not in protected:
             trimmed.pop(rk, None)
     if _json_utf8_len(trimmed, compact=True) <= RESULT_BYTE_BUDGET:
-        return trimmed, True
+        return _order_root_keys_byte0(trimmed, contract_keys), True
 
     def _strip_heavy_tables_and_readings(node: Any, readings_cap: int) -> None:
         if isinstance(node, dict):
@@ -559,9 +647,9 @@ def _compact_result_to_budget(result_obj: dict[str, Any], required_keys: set[str
 
     _strip_heavy_tables_and_readings(trimmed, 4)
     if _json_utf8_len(trimmed, compact=True) <= RESULT_BYTE_BUDGET:
-        return trimmed, True
+        return _order_root_keys_byte0(trimmed, contract_keys), True
 
-    # Stage B: Progressive recursive list/string tightening FIRST while preserving >=3 peak readings
+    # Stage B: Progressive recursive tightening while preserving >=3 peak readings
     tiers = (
         (12, 420, 180),
         (8, 300, 150),
@@ -572,16 +660,15 @@ def _compact_result_to_budget(result_obj: dict[str, Any], required_keys: set[str
     for max_l, max_s, max_q in tiers:
         trimmed = _shrink_recursive(trimmed, max_l, max_s, max_q, min_readings=3)
         if _json_utf8_len(trimmed, compact=True) <= RESULT_BYTE_BUDGET:
-            return trimmed, True
+            return _order_root_keys_byte0(trimmed, contract_keys), True
 
-    # Stage C: Extreme last-resort tightening (only for truly huge inputs exceeding budget after Stage B)
+    # Stage C: Extreme last-resort tightening for giant inputs
     for rcap, max_l, max_s, max_q in ((2, 2, 100, 70), (1, 1, 80, 60), (0, 1, 70, 55)):
         _strip_heavy_tables_and_readings(trimmed, rcap)
         trimmed = _shrink_recursive(trimmed, max_l, max_s, max_q, min_readings=rcap)
         if _json_utf8_len(trimmed, compact=True) <= RESULT_BYTE_BUDGET:
-            return trimmed, True
+            return _order_root_keys_byte0(trimmed, contract_keys), True
 
-    # Final per-key allowance guard while keeping EVERY required key present
     root_keys = [k for k in trimmed.keys() if k not in {"case_id", "status"}]
     per_key_cap = max(160, (RESULT_BYTE_BUDGET - 800) // max(len(root_keys), 1))
     for rk in root_keys:
@@ -599,16 +686,17 @@ def _compact_result_to_budget(result_obj: dict[str, Any], required_keys: set[str
         elif isinstance(val, str):
             trimmed[rk] = _trim_verbatim_quote(val, 120)
 
-    return trimmed, True
+    return _order_root_keys_byte0(trimmed, contract_keys), True
 
 
 def _assemble_result_json(
     inventory: dict[str, Any],
     audit: dict[str, Any],
     status: str,
+    status_reason: str,
 ) -> tuple[dict[str, Any], bool]:
     meta = inventory.get("case_meta") or {}
-    contract = meta.get("output_contract") if isinstance(meta.get("output_contract"), dict) else {}
+    contract_map, ordered_keys, _ = _get_contract_parts(inventory)
     draft = audit["draft"]
     case_id = str(meta.get("case_id") or "unknown-case")
 
@@ -624,7 +712,6 @@ def _assemble_result_json(
         for tb in inventory.get("tables") or []
     ]
 
-    # Deduplicate evidence list across draft.evidence and claims/answers evidence
     ev_seen: set[str] = set()
     all_ev: list[dict[str, Any]] = []
     for src_ev in (draft.get("evidence") or []):
@@ -652,6 +739,28 @@ def _assemble_result_json(
         "missing_pixel_figure_gaps": [g["figure_id"] for g in inventory.get("missing_pixel_figure_gaps") or []],
         "artifact_ref": "figure-elements.json",
     }
+    anomaly_summary: dict[str, Any] = {
+        "corrupt_images": [im["rel_path"] for im in inventory.get("images") or [] if im.get("status") == "empty_or_corrupt"],
+        "scanned_pdfs": list(inventory.get("scanned_pdfs") or []),
+        "missing_pixel_figure_gaps": [g["figure_id"] for g in inventory.get("missing_pixel_figure_gaps") or []],
+        "hard_error_count": len(audit["hard_errors"]),
+        "warning_count": len(audit["warnings"]),
+    }
+    artifacts_list = [
+        "result.json",
+        "figure-report.md",
+        "figure-elements.json",
+        "axis-calibration.json",
+        "tables-extracted.json",
+        "reconstructed-data.csv",
+        "crosscheck-matrix.csv",
+    ]
+    verification_obj = {
+        "ok": audit["ok"],
+        "hard_error_count": len(audit["hard_errors"]),
+        "warning_count": len(audit["warnings"]),
+        "autofix_count": len(audit["autofix_notes"]),
+    }
 
     structured_core: dict[str, Any] = {
         "summary": summary_text,
@@ -661,26 +770,14 @@ def _assemble_result_json(
         "crosschecks": audit.get("crosschecks") or [],
         "tables_summary": tables_compact,
         "missing_pixel_figure_gaps": inventory.get("missing_pixel_figure_gaps") or [],
-        "audit_summary": {
-            "ok": audit["ok"],
-            "hard_error_count": len(audit["hard_errors"]),
-            "warning_count": len(audit["warnings"]),
-            "autofix_count": len(audit["autofix_notes"]),
-        },
-        "artifacts": [
-            "result.json",
-            "figure-report.md",
-            "figure-elements.json",
-            "axis-calibration.json",
-            "tables-extracted.json",
-            "reconstructed-data.csv",
-            "crosscheck-matrix.csv",
-        ],
+        "audit_summary": verification_obj,
+        "artifacts": artifacts_list,
     }
 
     out: dict[str, Any] = {
         "case_id": case_id,
         "status": status,
+        "status_reason": status_reason,
         "result": structured_core,
         "claims": draft.get("claims") or [],
         "evidence": all_ev,
@@ -694,7 +791,7 @@ def _assemble_result_json(
     for ck, cv in custom_fields.items():
         if cv in (None, ""):
             continue
-        if ck in {"case_id", "status"}:
+        if ck in {"case_id", "status", "status_reason"}:
             continue
         if ck in _PROTECTED_CORE_KEYS:
             existing = out.get(ck)
@@ -704,33 +801,48 @@ def _assemble_result_json(
                 continue
         out[ck] = cv
 
-    # Guarantee 100% coverage of every root key declared in output_contract
     alias_lookup: dict[str, Any] = {
         "case_id": case_id,
         "status": status,
+        "status_reason": status_reason,
         "result": structured_core,
         "summary": summary_text,
         "deliverable": summary_text,
         "report": summary_text,
         "figure_summary": figure_summary,
+        "figures": draft.get("figure_elements") or [{"note": "No supplied figures; see missing_pixel_figure_gaps"}],
         "tables_summary": tables_compact,
+        "tables": tables_compact,
         "claims": out["claims"],
         "answers": draft.get("answers") or [],
         "evidence": all_ev,
-        "sources": all_ev,
+        "sources": all_ev or list(inventory.get("file_manifest") or []),
         "uncertainties": out["uncertainties"],
+        "uncertainty": out["uncertainties"],
         "limitations": out["uncertainties"],
         "missing_information": inventory.get("missing_pixel_figure_gaps") or [],
+        "missing_pixel_figure_gaps": inventory.get("missing_pixel_figure_gaps") or [],
+        "missing_figures": inventory.get("missing_pixel_figure_gaps") or [],
         "figure_elements": draft.get("figure_elements") or [],
         "axis_calibrations": audit.get("axis_calibrations") or [],
+        "axis_calibration": audit.get("axis_calibrations") or [],
         "scale_bars": audit.get("scale_bars") or [],
         "crosschecks": audit.get("crosschecks") or [],
         "reconstructed_data": audit.get("reconstructed_rows") or [],
-        "tables": tables_compact,
+        "data_points": audit.get("reconstructed_rows") or [],
+        "anomaly_report": anomaly_summary,
+        "verification": verification_obj,
+        "artifacts": artifacts_list,
         "change_records": audit.get("autofix_notes") or ["No post-hoc data edits; deterministic audit completed."],
+        "change_log": audit.get("autofix_notes") or ["No post-hoc data edits; deterministic audit completed."],
     }
-    for req_k, req_desc in contract.items():
+
+    for req_k in ordered_keys:
+        req_desc = contract_map.get(req_k)
         if req_k in out and out[req_k] not in (None, ""):
+            continue
+        if isinstance(req_desc, dict) and req_desc.get("type") == "path" and req_desc.get("value"):
+            out[req_k] = str(req_desc["value"])
             continue
         if req_k in draft and draft[req_k] not in (None, "") and req_k not in _PROTECTED_CORE_KEYS:
             out[req_k] = draft[req_k]
@@ -748,8 +860,7 @@ def _assemble_result_json(
                 "artifact_ref": "figure-report.md",
             }
 
-    req_keys = set(contract.keys()) | {"case_id", "status"}
-    return _compact_result_to_budget(out, req_keys)
+    return _compact_result_to_budget(out, ordered_keys)
 
 
 def _emit_bundle(
@@ -757,9 +868,10 @@ def _emit_bundle(
     audit: dict[str, Any],
     out_dir: Path,
     result_path: Path | None = None,
+    stage_partial: bool = False,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    status = _resolve_status(inventory, audit)
+    status, status_reason = _resolve_status(inventory, audit, stage_partial=stage_partial)
     draft = audit["draft"]
 
     _write_json(out_dir / "tables-extracted.json", {"tables": inventory.get("tables") or []})
@@ -777,7 +889,8 @@ def _emit_bundle(
     )
 
     rec_headers = [
-        "figure_id", "panel", "series", "x_value", "x_unit", "y_value", "y_unit",
+        "figure_id", "panel", "series", "x_var", "x_value", "x_unit", "y_var", "y_value", "y_unit",
+        "error_bar_type", "error_low", "error_high", "n", "sig_marker",
         "reading_source", "uncertainty_bound", "locator",
     ]
     rec_rows = [
@@ -788,7 +901,8 @@ def _emit_bundle(
 
     xc_headers = [
         "check_id", "variable", "figure_locator", "figure_value", "figure_unit",
-        "reference_locator", "reference_value", "reference_unit", "verdict", "note",
+        "reference_locator", "reference_value", "reference_unit",
+        "unit_check", "diff_summary", "verdict", "note",
     ]
     xc_rows = [
         [c.get(h, "") for h in xc_headers]
@@ -796,10 +910,10 @@ def _emit_bundle(
     ]
     _write_csv(out_dir / "crosscheck-matrix.csv", xc_headers, xc_rows)
 
-    report_md = _render_report_md(inventory, audit, status)
+    report_md = _render_report_md(inventory, audit, status, status_reason)
     (out_dir / "figure-report.md").write_text(report_md, encoding="utf-8")
 
-    res_obj, use_compact = _assemble_result_json(inventory, audit, status)
+    res_obj, use_compact = _assemble_result_json(inventory, audit, status, status_reason)
     target_json = result_path if result_path is not None else (out_dir / "result.json")
     nbytes = _write_json(target_json, res_obj, compact=use_compact)
 
@@ -821,7 +935,7 @@ def _emit_bundle(
 
 
 def execute_inspect(input_dir: Path, work_dir: Path, out_dir: Path) -> dict[str, Any]:
-    """Stage 1: harvest assets/tables/corpus, write stage1_brief.md & baseline deliverables."""
+    """Stage 1: harvest assets/tables/corpus, write stage1_brief.md & honest partial early baseline."""
     work_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     inventory = harvest_corpus_inventory(input_dir)
@@ -829,19 +943,19 @@ def execute_inspect(input_dir: Path, work_dir: Path, out_dir: Path) -> dict[str,
     brief_path = write_stage1_brief(inventory, work_dir)
     _write_json(out_dir / "tables-extracted.json", {"tables": inventory.get("tables") or []})
 
-    # Write early honest baseline result so interrupted runs still leave valid artifacts
     base_draft = synthesize_standalone_draft(inventory)
     audit = run_full_draft_audit(base_draft, inventory)
-    summary = _emit_bundle(inventory, audit, out_dir)
+    summary = _emit_bundle(inventory, audit, out_dir, stage_partial=True)
     summary["stage"] = "inspect"
     summary["brief_path"] = str(brief_path)
+    summary["next_action"] = "READ_STAGE1_BRIEF_AND_WRITE_AGENT_ANALYSIS"
     return summary
 
 
 def _locate_agent_json(work_dir: Path, explicit: Path | None) -> Path | None:
     if explicit and explicit.is_file():
         return explicit
-    for cand in ("agent_analysis.json", "chart_draft.json"):
+    for cand in ("agent_analysis.json", "chart_draft.json", "figure_analysis_draft.json"):
         p = work_dir / cand
         if p.is_file():
             return p
@@ -887,9 +1001,14 @@ def execute_finalize(
         draft = synthesize_standalone_draft(inventory)
 
     audit = run_full_draft_audit(draft, inventory)
-    summary = _emit_bundle(inventory, audit, out_dir, result_path=result_path)
+    summary = _emit_bundle(inventory, audit, out_dir, result_path=result_path, stage_partial=False)
     summary["stage"] = "finalize"
     summary["draft_source"] = draft_source
+    summary["next_action"] = (
+        "DONE_STOP_NOW_OUTPUT_CONCISE_SUMMARY"
+        if summary["ok"]
+        else "FIX_HARD_ERRORS_IN_AGENT_ANALYSIS_AND_RETRY_FINALIZE"
+    )
     return summary
 
 
@@ -905,7 +1024,6 @@ def execute_single_case(
     in_dir = case_path.parent
     inventory = harvest_corpus_inventory(in_dir, case_path=case_path)
 
-    # Graceful empty / missing input handling (exits 0 with honest status)
     eff_work.mkdir(parents=True, exist_ok=True)
     _write_json(eff_work / "inventory.json", inventory)
     write_stage1_brief(inventory, eff_work)
@@ -921,7 +1039,7 @@ def execute_single_case(
         draft = synthesize_standalone_draft(inventory)
 
     audit = run_full_draft_audit(draft, inventory)
-    summary = _emit_bundle(inventory, audit, out_dir, result_path=output_json)
+    summary = _emit_bundle(inventory, audit, out_dir, result_path=output_json, stage_partial=False)
     summary["stage"] = "single_case"
     return summary
 
@@ -929,17 +1047,15 @@ def execute_single_case(
 def _build_synthetic_imagej_tiff() -> bytes:
     """Create a tiny valid little-endian ImageJ TIFF header in memory for selftesting."""
     desc = b"ImageJ=1.54f\nunit=um\n\x00"
-    # Header (8B) + IFD (2 + 4*12 + 4 = 54B) -> data starts at offset 62
     ifd_off = 8
     data_off = ifd_off + 2 + 4 * 12 + 4
     desc_off = data_off
     xres_off = desc_off + len(desc)
-    # 4 pixels per um -> 0.25 um/px
     entries = [
-        (256, 4, 1, 512),        # ImageWidth
-        (257, 4, 1, 512),        # ImageLength
+        (256, 4, 1, 512),
+        (257, 4, 1, 512),
         (270, 2, len(desc), desc_off),
-        (282, 5, 1, xres_off),   # XResolution RATIONAL
+        (282, 5, 1, xres_off),
     ]
     buf = bytearray()
     buf.extend(struct.pack("<2sHI", b"II", 42, ifd_off))
@@ -953,18 +1069,18 @@ def _build_synthetic_imagej_tiff() -> bytes:
 
 
 def run_selftest_suite() -> dict[str, Any]:
-    """Execute offline deterministic verification across 8 core scientific invariants."""
+    """Execute offline deterministic verification across 12 core metrology & schema invariants."""
     checks: dict[str, bool] = {}
 
-    # 1. Log10 OLS calibration & mislabel rejection
+    # 1. Log10 OLS calibration & mislabel rejection (including px/data_value alias)
     cal_good = evaluate_axis_calibration(
         {
             "figure_id": "Figure 1",
-            "panel": "a",
+            "subfigure": "a",
             "axis": "y",
             "scale_type": "log10",
             "unit": "mA/cm2",
-            "anchors": [{"pixel": 300, "value": 1}, {"pixel": 200, "value": 10}, {"pixel": 100, "value": 100}],
+            "anchors": [{"px": 300, "data_value": 1}, {"px": 200, "data_value": 10}, {"px": 100, "data_value": 100}],
         }
     )
     cal_bad = evaluate_axis_calibration(
@@ -1046,7 +1162,7 @@ def run_selftest_suite() -> dict[str, Any]:
             encoding="utf-8",
         )
 
-        # SVG digitization check
+        # SVG digitization check including endpoints
         dig = digitize_series_curve(
             in_dir / "figure_1_cycles.svg",
             plot_box=[60, 30, 360, 250],
@@ -1055,16 +1171,34 @@ def run_selftest_suite() -> dict[str, Any]:
             target_hex="#0072B2",
             num_samples=4,
         )
-        checks["svg_curve_digitize"] = bool(dig.get("ok") and len(dig.get("points") or []) == 4)
+        checks["svg_curve_digitize"] = bool(
+            dig.get("ok") and len(dig.get("points") or []) == 4 and "start" in (dig.get("endpoints") or {})
+        )
 
-        # Normal standalone execution check
+        # Stage-1 inspect -> honest partial, then Stage-4 finalize -> answered
+        insp_work = root / "work_insp"
+        insp_out = root / "out_insp"
+        res_insp = execute_inspect(in_dir, insp_work, insp_out)
+        insp_obj = json.loads((insp_out / "result.json").read_text(encoding="utf-8"))
+        res_fin_fb = execute_finalize(in_dir, insp_work, insp_out)
+        fin_fb_obj = json.loads((insp_out / "result.json").read_text(encoding="utf-8"))
+        checks["inspect_partial_then_finalize_answered"] = (
+            res_insp["ok"]
+            and insp_obj["status"] == "partial"
+            and res_fin_fb["ok"]
+            and fin_fb_obj["status"] == "answered"
+        )
+
+        # Normal standalone execution check + Byte-0 key ordering
         out_normal = root / "out_norm" / "result.json"
         res_norm = execute_single_case(in_dir / "case.json", out_normal)
         norm_obj = json.loads(out_normal.read_text(encoding="utf-8"))
+        top_keys = list(norm_obj.keys())
         checks["normal_case_non_partial_and_compact"] = (
             res_norm["ok"]
             and norm_obj["status"] == "answered"
-            and res_norm["result_bytes"] <= 20000
+            and top_keys[:6] == ["case_id", "status", "result", "claims", "evidence", "uncertainties"]
+            and res_norm["result_bytes"] <= RESULT_BYTE_BUDGET
             and res_norm["scale_bars"] >= 1
             and res_norm["missing_pixel_gaps"] == 1
         )
@@ -1102,7 +1236,7 @@ def run_selftest_suite() -> dict[str, Any]:
             and "CAUSAL_OVEREXTRAPOLATION" in joined_errs
         )
 
-        # Agent-JSON lossless adoption + >=0.85 quote snap + absent uncertainty_bound fill
+        # Agent-JSON lossless adoption + top-level reconstructed_data alias + auto-merged uncertainties
         agent_p = root / "work_ag" / "agent_analysis.json"
         agent_p.parent.mkdir(parents=True, exist_ok=True)
         agent_p.write_text(
@@ -1111,21 +1245,35 @@ def run_selftest_suite() -> dict[str, Any]:
                     "figure_elements": [
                         {
                             "figure_id": "Figure 1",
-                            "panel": "main",
+                            "subfigure": "main",
                             "source_image": "figure_1_cycles.svg",
-                            "error_bar_definition": "unspecified",
+                            "error_bars": "unspecified",
                             "sample_size_n": 4,
                             "readings": [
                                 {
                                     "series": "Cell-A",
-                                    "x_value": 100,
+                                    "x": 100,
                                     "x_unit": "cycles",
-                                    "y_value": 184.0,
+                                    "y": 184.0,
                                     "y_unit": "mAh/g",
                                     "reading_source": "visual_estimate",
-                                    "locator": "Figure 1 blue trace at x=100",
+                                    "reading_basis": "Figure 1 blue trace at x=100",
                                 }
                             ],
+                        }
+                    ],
+                    "reconstructed_data": [
+                        {
+                            "figure_id": "Figure 1",
+                            "panel": "main",
+                            "series": "Cell-A",
+                            "x": 50,
+                            "x_unit": "cycles",
+                            "y": 198.0,
+                            "y_unit": "mAh/g",
+                            "reading_source": "pixel_calibrated",
+                            "uncertainty": "±0.8 mAh/g",
+                            "locator": "Figure 1 blue trace at x=50",
                         }
                     ],
                     "scale_bars": [{"figure_id": "Figure 2", "labeled_length": 500, "unit": "nm", "pixel_length": None}],
@@ -1173,6 +1321,8 @@ def run_selftest_suite() -> dict[str, Any]:
         ag_obj = json.loads((out_ag / "result.json").read_text(encoding="utf-8"))
         ag_figs = ag_obj["result"]["figure_elements"]
         ag_rd = next(iter(next(iter(ag_figs))["readings"]))
+        rec_csv_lines = (out_ag / "reconstructed-data.csv").read_text(encoding="utf-8").splitlines()
+        ag_u_kinds = {u.get("kind") for u in ag_obj.get("uncertainties") or [] if isinstance(u, dict)}
         checks["agent_json_lossless_and_autofix"] = (
             res_ag["ok"]
             and ag_obj["status"] == "answered"
@@ -1182,9 +1332,50 @@ def run_selftest_suite() -> dict[str, Any]:
             and ag_obj.get("custom_audit_tag") == "preserved_custom_value"
             and "Agent-authored structured battery cycling audit" in ag_obj["result"]["summary"]
             and bool(ag_rd.get("uncertainty_bound"))
+            and len(rec_csv_lines) == 3
+            and {"pixel_not_supplied", "error_bar_definition_unspecified", "source_conflict"}.issubset(ag_u_kinds)
         )
 
-        # Oversized 84-row x 30-column + multi-contract-key compaction stress test (<= 19,500 B)
+        # List-shaped output_contract + dict-shaped material.json embedded tables & text
+        mat_dir = root / "mat_case"
+        mat_dir.mkdir()
+        (mat_dir / "case.json").write_text(
+            json.dumps(
+                {
+                    "id": "selftest-list-contract-01",
+                    "output_contract": ["case_id", "status", "figure_summary", "tables_summary", "claims", "uncertainties"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (mat_dir / "material.json").write_text(
+            json.dumps(
+                {
+                    "text": "Figure 1 shows Cat-X delivering 210 mV overpotential in 0.5 M H2SO4.",
+                    "tables": [
+                        {
+                            "title": "Table 1",
+                            "header": ["Sample", "Overpotential_mV", "Replicates_n"],
+                            "rows": [["Cat-X", "225", "3"]],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        out_mat = root / "out_mat" / "result.json"
+        res_mat = execute_single_case(mat_dir / "case.json", out_mat)
+        mat_obj = json.loads(out_mat.read_text(encoding="utf-8"))
+        checks["list_contract_and_material_json_tables"] = (
+            res_mat["ok"]
+            and mat_obj["case_id"] == "selftest-list-contract-01"
+            and mat_obj["status"] == "answered"
+            and list(mat_obj.keys())[:6] == ["case_id", "status", "figure_summary", "tables_summary", "claims", "uncertainties"]
+            and res_mat["tables"] == 1
+            and res_mat["crosschecks"] >= 1
+        )
+
+        # Oversized 84-row x 30-column + multi-contract-key compaction stress test (<= 18,500 B)
         big_dir = root / "big_case"
         big_dir.mkdir()
         (big_dir / "case.json").write_text(
@@ -1235,7 +1426,7 @@ def run_selftest_suite() -> dict[str, Any]:
             and no_quote_ellipsis
         )
 
-        # Peak readings preservation during compaction (must preserve >=3 readings while staying <= 19,500 B)
+        # Peak readings preservation during compaction (must preserve >=3 readings while staying <= 18,500 B)
         peak_agent = root / "work_peak" / "agent_analysis.json"
         peak_agent.parent.mkdir(parents=True, exist_ok=True)
         peak_agent.write_text(
@@ -1321,6 +1512,24 @@ def run_selftest_suite() -> dict[str, Any]:
             and rate_hits[0]["verdict"] == "discrepancy"
             and pc_audit["ok"]
             and kept_csv_q == csv_quote
+        )
+
+        # Corrupt 0-byte image graceful partial handling
+        cor_dir = root / "corrupt_case"
+        cor_dir.mkdir()
+        (cor_dir / "case.json").write_text(
+            json.dumps({"case_id": "selftest-corrupt-img", "output_contract": {"case_id": "string", "status": "answered|partial", "result": "object", "uncertainties": "list"}}),
+            encoding="utf-8",
+        )
+        (cor_dir / "figure_1.png").write_bytes(b"")
+        (cor_dir / "table.csv").write_text("Sample,Val_mV\nS1,120\n", encoding="utf-8")
+        out_cor = root / "out_cor" / "result.json"
+        res_cor = execute_single_case(cor_dir / "case.json", out_cor)
+        cor_obj = json.loads(out_cor.read_text(encoding="utf-8"))
+        checks["corrupt_image_honest_partial"] = (
+            res_cor["ok"]
+            and cor_obj["status"] == "partial"
+            and any(u.get("kind") == "corrupt_or_unreadable_image" for u in cor_obj.get("uncertainties") or [] if isinstance(u, dict))
         )
 
         # Missing & empty case graceful degradation

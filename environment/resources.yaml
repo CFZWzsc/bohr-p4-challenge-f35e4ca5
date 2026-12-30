@@ -1,6 +1,6 @@
 skill:
   name: scifig-evidence-auditor
-  version: 1.0.0
+  version: 2.0.0
   entry: SKILL.md
   license: MIT
 
@@ -14,11 +14,12 @@ runtime:
   optional_python_packages:
     - pillow
     - numpy
+    - scipy
     - pymupdf
     - pypdf
     - pdfplumber
     - pytesseract
-  degradation_policy: "Pure Python standard library supports CSV, TSV, Markdown, HTML, DOCX, JSON, SVG parsing, TIFF/OME-TIFF/ImageJ header scale decoding, OLS calibration, SI crosschecking, and three-state graceful exits when optional imaging or PDF packages are absent."
+  degradation_policy: "Pure Python standard library supports CSV, TSV, Markdown, HTML, DOCX, dict/list JSON (including material.json), SVG parsing and digitization, 3-tier TIFF/OME-TIFF/ImageJ header scale decoding, OLS calibration, SI-scaled crosschecking, and three-state graceful exits when optional imaging or PDF packages are absent."
 
 bundled_files:
   scripts:

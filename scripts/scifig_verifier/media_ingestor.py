@@ -1,4 +1,4 @@
-"""Multi-format media, table, corpus, TIFF scale-bar, and SVG/raster harvester."""
+"""Multi-format media, table, corpus, TIFF scale-bar, OCR tick, and SVG/raster harvester."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from .schema_types import (
     PassageAnchor,
     ScaleBarRecord,
     TableSnapshot,
+    normalize_case_meta,
     normalize_figure_id,
     parse_error_bar_type,
     parse_number,
@@ -32,7 +33,11 @@ TEXT_EXTS = {".md", ".txt", ".tex", ".rst"}
 TABLE_EXTS = {".csv", ".tsv"}
 HTML_EXTS = {".html", ".htm"}
 
-_FIG_REF_RE = re.compile(r"\b(?:Figures?|Figs?\.?)\s*([S]?\d+)([a-z])?\b|图\s*([S]?\d+)([a-z])?", re.I)
+_FIG_REF_RE = re.compile(
+    r"\b(?:Extended\s+Data\s+Figs?\.?|Extended\s+Data\s+Figures?|Figures?|Figs?\.?)\s*([S]?\d+)([a-z])?\b"
+    r"|(?:附图|图)\s*([S]?\d+)([a-z])?",
+    re.I,
+)
 _SCALEBAR_RE = re.compile(
     r"(?:scale\s*bars?\s*(?:=|is|of|:|represents?|indicates?)?\s*|比例尺\s*(?:为|=|:|约)?\s*)"
     r"(\d+(?:\.\d+)?)\s*(nm|µm|μm|um|mm|cm|Å|angstrom)\b"
@@ -42,9 +47,11 @@ _SCALEBAR_RE = re.compile(
 _ERRBAR_CUE_RE = re.compile(r"(error\s*bars?|误差棒|误差线)", re.I)
 _ERRBAR_UNSPEC_RE = re.compile(r"(not\s+specified|unspecified|not\s+defined|未说明|未注明|未明确)", re.I)
 _SAMPLE_N_RE = re.compile(
-    r"\bn\s*=\s*(\d+)\b|\b(three|four|five|six|seven|eight|nine|ten)\s+(?:electrodes?|cells?|replicates?|samples?|trials?|mice)\b",
+    r"\bn\s*=\s*(\d+)\b|\b(three|four|five|six|seven|eight|nine|ten)\s+(?:[a-z]+\s+)?(?:electrodes?|cells?|replicates?|samples?|trials?|mice)\b",
     re.I,
 )
+_NUM_TICK_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_SECRET_LINE_RE = re.compile(r"(?:asp_[A-Za-z0-9_\-]{12,}|cpk_[A-Za-z0-9_\-]{12,}|sk-[A-Za-z0-9]{12,}|ghp_[A-Za-z0-9]{20,})")
 _WORD_NUM = {"three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
 
 
@@ -54,7 +61,7 @@ def sha256_bytes_hex(blob: bytes) -> str:
 
 def probe_capabilities() -> dict[str, bool]:
     caps: dict[str, bool] = {}
-    for mod in ("PIL", "numpy", "fitz", "pypdf", "pdfplumber", "pytesseract"):
+    for mod in ("PIL", "numpy", "scipy", "fitz", "pypdf", "pdfplumber", "pytesseract"):
         try:
             __import__(mod)
             caps[mod] = True
@@ -62,6 +69,7 @@ def probe_capabilities() -> dict[str, bool]:
             caps[mod] = False
     caps["tesseract_cli"] = shutil.which("tesseract") is not None
     caps["pdftotext_cli"] = shutil.which("pdftotext") is not None
+    caps["pdftoppm_cli"] = shutil.which("pdftoppm") is not None
     return caps
 
 
@@ -198,7 +206,7 @@ def _read_header_dims(raw: bytes, ext: str) -> tuple[int, int, str]:
     return 0, 0, ext.lstrip(".").upper() or "UNKNOWN"
 
 
-def _inspect_svg_file(path: Path) -> tuple[int, int, list[int], list[str], list[str]]:
+def _inspect_svg_file(path: Path) -> tuple[int, int, list[int], list[str], list[str], str]:
     """Pure-stdlib SVG geometry, color palette, plot-box, and text label parser."""
     txt = path.read_text(encoding="utf-8", errors="replace")
     width, height = 0, 0
@@ -208,7 +216,7 @@ def _inspect_svg_file(path: Path) -> tuple[int, int, list[int], list[str], list[
     try:
         root = ET.fromstring(txt)
     except ET.ParseError:
-        return width, height, plot_box, colors, texts
+        return width, height, plot_box, colors, texts, "empty_or_corrupt"
 
     vb = root.attrib.get("viewBox", "")
     parts = [parse_number(p) for p in re.split(r"[\s,]+", vb.strip()) if p.strip()]
@@ -244,39 +252,165 @@ def _inspect_svg_file(path: Path) -> tuple[int, int, list[int], list[str], list[
             if content:
                 texts.append(content)
     colors = sorted(seen_colors)[:8]
-    return width, height, plot_box, colors, texts[:40]
+    return width, height, plot_box, colors, texts[:40], "ok"
 
 
-def _inspect_raster_optional(path: Path) -> tuple[int, int, list[int], list[str], str, list[str], list[str]]:
+def _assign_ocr_zone(cx: float, cy: float, width: int, height: int, box: list[int]) -> str:
+    if len(box) == 4:
+        bx0, by0, bx1, by1 = box
+        if cx < bx0:
+            return "left_axis_zone"
+        if cx > bx1:
+            return "right_axis_zone"
+        if cy > by1:
+            return "bottom_axis_zone"
+        if cy < by0:
+            return "top_title_zone"
+        return "inside_plot_zone"
+    if cx < 0.16 * width:
+        return "left_axis_zone"
+    if cy > 0.84 * height:
+        return "bottom_axis_zone"
+    if cy < 0.14 * height:
+        return "top_title_zone"
+    return "inside_plot_zone"
+
+
+def _probe_ocr_ticks(path: Path, width: int, height: int, plot_box: list[int]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Run zone-aware TSV OCR via tesseract CLI if available, else fall back to pytesseract tokens."""
+    ticks: list[dict[str, Any]] = []
+    tokens: list[str] = []
+    tess = shutil.which("tesseract")
+    if tess:
+        try:
+            proc = subprocess.run(
+                [tess, str(path), "stdout", "--psm", "11", "tsv"],
+                capture_output=True,
+                text=True,
+                timeout=12,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                for row in csv.DictReader(io.StringIO(proc.stdout), delimiter="\t"):
+                    txt = str(row.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    try:
+                        conf = float(row.get("conf") or -1)
+                        lx = int(float(row.get("left") or 0))
+                        ty = int(float(row.get("top") or 0))
+                        bw = int(float(row.get("width") or 0))
+                        bh = int(float(row.get("height") or 0))
+                    except ValueError:
+                        continue
+                    if conf < 25.0:
+                        continue
+                    cx = round(lx + bw * 0.5, 1)
+                    cy = round(ty + bh * 0.5, 1)
+                    zone = _assign_ocr_zone(cx, cy, width, height, plot_box)
+                    clean_num = txt.replace("−", "-").replace(",", "")
+                    if _NUM_TICK_RE.match(clean_num) and zone in {"left_axis_zone", "bottom_axis_zone", "right_axis_zone"}:
+                        ticks.append({"text": txt, "value": float(clean_num), "center": [cx, cy], "zone": zone})
+                    else:
+                        tokens.append(txt)
+                return ticks[:24], tokens[:30]
+        except Exception:
+            pass
+
+    try:
+        import pytesseract  # type: ignore
+
+        raw_ocr = pytesseract.image_to_string(str(path), timeout=8)
+        tokens = [t.strip() for t in re.split(r"[\s,;]+", raw_ocr) if t.strip()][:30]
+    except (ImportError, Exception):
+        pass
+    return ticks, tokens
+
+
+def _find_scalebar_lines(gray_arr: Any, width: int, height: int) -> list[dict[str, Any]]:
+    """Detect high-contrast horizontal scale-bar line candidates in the lower 22% band."""
+    try:
+        import numpy as np  # type: ignore
+    except ImportError:
+        return []
+    low_y0 = int(height * 0.78)
+    band = gray_arr[low_y0:, :]
+    if band.size == 0:
+        return []
+    dark_bg = float(band.mean()) < 100.0
+    mask = (band > 225) if dark_bg else (band < 30)
+    raw_hits: list[tuple[int, int, int, int]] = []
+    min_len = max(18, int(0.04 * width))
+    max_len = int(0.45 * width)
+    for r_off in range(mask.shape[0]):
+        row_b = mask[r_off]
+        if not row_b.any():
+            continue
+        edges = np.diff(np.concatenate(([0], row_b.astype(np.int8), [0])))
+        starts = np.where(edges == 1)[0]
+        ends = np.where(edges == -1)[0]
+        for st, en in zip(starts, ends):
+            seg = int(en - st)
+            if min_len <= seg <= max_len:
+                raw_hits.append((seg, int(st), int(en), low_y0 + r_off))
+    raw_hits.sort(key=lambda item: (-item[0], item[3]))
+    kept: list[dict[str, Any]] = []
+    for seg, st, en, y_pos in raw_hits:
+        if all(abs(y_pos - k["y_px"]) > 12 for k in kept):
+            kept.append(
+                {
+                    "x_start_px": st,
+                    "x_end_px": en,
+                    "y_px": y_pos,
+                    "pixel_length": seg,
+                    "polarity": "bright_on_dark" if dark_bg else "dark_on_light",
+                }
+            )
+        if len(kept) >= 2:
+            break
+    return kept
+
+
+def _inspect_raster_optional(
+    path: Path,
+) -> tuple[int, int, str, list[int], dict[str, int], list[str], str, list[dict[str, Any]], list[str], list[dict[str, Any]], list[str]]:
     """Optional PIL+numpy visual probe with safe graceful degradation."""
     plot_box: list[int] = []
+    margin_ink: dict[str, int] = {}
     colors: list[str] = []
     subpanel = "single_or_unchecked"
+    scalebar_cands: list[dict[str, Any]] = []
     flags: list[str] = []
+    ocr_ticks: list[dict[str, Any]] = []
     ocr_tokens: list[str] = []
     w, h = 0, 0
+    status = "ok"
+
     try:
         from PIL import Image  # type: ignore
         import numpy as np  # type: ignore
+    except ImportError:
+        return w, h, "pillow_unavailable", plot_box, margin_ink, colors, subpanel, scalebar_cands, flags, ocr_ticks, ocr_tokens
 
+    try:
         with Image.open(path) as im:
             rgb = im.convert("RGB")
             w, h = rgb.size
             arr = np.asarray(rgb, dtype=np.uint8)
-    except (ImportError, Exception):
-        return w, h, plot_box, colors, subpanel, flags, ocr_tokens
+    except Exception as exc:
+        flags.append(f"image_decode_failed:{type(exc).__name__}")
+        return 0, 0, "empty_or_corrupt", plot_box, margin_ink, colors, subpanel, scalebar_cands, flags, ocr_ticks, ocr_tokens
 
-    if min(w, h) < 240:
+    if min(w, h) < 120:
         flags.append(f"low_resolution({w}x{h})")
     gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
     white_frac = float((gray > 245).mean())
     dark_frac = float((gray < 15).mean())
-    if white_frac > 0.96:
+    if white_frac > 0.996:
         flags.append("mostly_blank_or_overexposed")
-    if dark_frac > 0.85:
+    if dark_frac > 0.90:
         flags.append("heavily_dark_or_inverted")
 
-    # Detect non-white ink touching border (potential figure crop)
     border_ink = (
         (gray[0, :] < 200).mean() > 0.25
         or (gray[-1, :] < 200).mean() > 0.25
@@ -286,72 +420,76 @@ def _inspect_raster_optional(path: Path) -> tuple[int, int, list[int], list[str]
     if border_ink:
         flags.append("border_ink_possible_crop")
 
-    # Estimate plot frame via dark-line density projections
-    dark_mask = gray < 130
+    dark_mask = gray < 120
     row_proj = dark_mask.mean(axis=1)
     col_proj = dark_mask.mean(axis=0)
-    cand_rows = [i for i, v in enumerate(row_proj) if v > 0.25]
-    cand_cols = [i for i, v in enumerate(col_proj) if v > 0.25]
+    cand_rows = [i for i, v in enumerate(row_proj) if v > 0.24]
+    cand_cols = [i for i, v in enumerate(col_proj) if v > 0.24]
     if len(cand_rows) >= 2 and len(cand_cols) >= 2:
         x0, x1 = int(cand_cols[0]), int(cand_cols[-1])
         y0, y1 = int(cand_rows[0]), int(cand_rows[-1])
         if (x1 - x0) > w * 0.2 and (y1 - y0) > h * 0.2:
             plot_box = [x0, y0, x1, y1]
+            margin_ink = {
+                "left": int((gray[:, :x0] < 200).sum()) if x0 > 0 else 0,
+                "right": int((gray[:, x1 + 1 :] < 200).sum()) if x1 + 1 < w else 0,
+                "top": int((gray[:y0, :] < 200).sum()) if y0 > 0 else 0,
+                "bottom": int((gray[y1 + 1 :, :] < 200).sum()) if y1 + 1 < h else 0,
+            }
 
-    # Check interior white gutters for multi-panel layout hint
     mid_r = (gray[int(h * 0.25) : int(h * 0.75), :] > 248).mean(axis=1)
     mid_c = (gray[:, int(w * 0.25) : int(w * 0.75)] > 248).mean(axis=0)
-    has_h_gap = bool((mid_r > 0.985).sum() >= max(8, int(h * 0.025)))
-    has_v_gap = bool((mid_c > 0.985).sum() >= max(8, int(w * 0.025)))
-    if has_h_gap or has_v_gap:
-        subpanel = f"possible_multipanel(h_gap={has_h_gap},v_gap={has_v_gap})"
+    has_h_gap = bool((mid_r > 0.985).sum() >= max(6, int(h * 0.02)))
+    has_v_gap = bool((mid_c > 0.985).sum() >= max(6, int(w * 0.02)))
+    if has_h_gap and has_v_gap:
+        subpanel = "multi_panel_grid"
+    elif has_v_gap:
+        subpanel = "multi_panel_horizontal"
+    elif has_h_gap:
+        subpanel = "multi_panel_vertical"
     else:
         subpanel = "single_panel_likely"
 
-    # Extract saturated dominant curve colors (downsampled for speed)
-    sub = arr[:: max(1, h // 220), :: max(1, w // 220)].reshape(-1, 3)
+    rx0, ry0, rx1, ry1 = plot_box if len(plot_box) == 4 else (0, 0, w - 1, h - 1)
+    roi = arr[ry0 : ry1 + 1, rx0 : rx1 + 1]
+    sub = roi[:: max(1, roi.shape[0] // 200), :: max(1, roi.shape[1] // 200)].reshape(-1, 3)
     spread = sub.max(axis=1).astype(int) - sub.min(axis=1).astype(int)
-    sat = sub[spread > 35]
+    lum = sub.mean(axis=1)
+    sat = sub[(spread > 38) & (lum < 240) & (lum > 18)]
     if len(sat) > 10:
         quant = (sat // 24) * 24 + 12
-        uniq, counts = np.unique(quant, axis=0, return_counts=True)
+        uniq, inv, counts = np.unique(quant, axis=0, return_inverse=True, return_counts=True)
         order = np.argsort(-counts)
         for idx in order[:6]:
-            r, g, b = [int(min(255, c)) for c in uniq[idx]]
-            colors.append(f"#{r:02X}{g:02X}{b:02X}")
+            med = np.median(sat[inv == idx], axis=0).astype(int)
+            colors.append(f"#{int(med[0]):02X}{int(med[1]):02X}{int(med[2]):02X}")
 
-    # Optional OCR ticks (strictly guarded)
-    try:
-        import pytesseract  # type: ignore
-
-        raw_ocr = pytesseract.image_to_string(str(path), timeout=8)
-        toks = [t.strip() for t in re.split(r"[\s,;]+", raw_ocr) if t.strip()]
-        ocr_tokens = toks[:30]
-    except (ImportError, Exception):
-        if shutil.which("tesseract"):
-            try:
-                proc = subprocess.run(
-                    ["tesseract", str(path), "stdout", "--psm", "6"],
-                    capture_output=True,
-                    text=True,
-                    timeout=8,
-                )
-                if proc.returncode == 0 and proc.stdout:
-                    ocr_tokens = [t.strip() for t in re.split(r"[\s,;]+", proc.stdout) if t.strip()][:30]
-            except Exception:
-                pass
-
-    return w, h, plot_box, colors, subpanel, flags, ocr_tokens
+    scalebar_cands = _find_scalebar_lines(gray, w, h)
+    ocr_ticks, ocr_tokens = _probe_ocr_ticks(path, w, h, plot_box)
+    return w, h, status, plot_box, margin_ink, colors, subpanel, scalebar_cands, flags, ocr_ticks, ocr_tokens
 
 
 def inspect_image_asset(path: Path, base_dir: Path) -> ImageDiagnostic:
     raw = path.read_bytes()
     ext = path.suffix.lower()
     rel = path.relative_to(base_dir).as_posix()
-    digest = sha256_bytes_hex(raw)
+    digest = sha256_bytes_hex(raw) if raw else ""
+
+    if len(raw) == 0:
+        return ImageDiagnostic(
+            filename=path.name,
+            rel_path=rel,
+            sha256="",
+            format_name=ext.lstrip(".").upper() or "UNKNOWN",
+            width=0,
+            height=0,
+            status="empty_or_corrupt",
+            quality_flags=["empty_image_0_bytes"],
+        )
 
     if ext == ".svg":
-        w, h, pbox, colors, texts = _inspect_svg_file(path)
+        w, h, pbox, colors, texts, st = _inspect_svg_file(path)
+        flags = ["svg_parse_failed"] if st != "ok" else []
         return ImageDiagnostic(
             filename=path.name,
             rel_path=rel,
@@ -359,27 +497,38 @@ def inspect_image_asset(path: Path, base_dir: Path) -> ImageDiagnostic:
             format_name="SVG",
             width=w,
             height=h,
+            status=st,
             plot_box_hint=pbox,
             dominant_colors=colors,
             subpanel_hint="vector_svg",
             svg_text_hints=texts,
+            quality_flags=flags,
         )
 
     w, h, fmt = _read_header_dims(raw, ext)
     tiff_scale = decode_tiff_physical_scale(raw) if ext in {".tif", ".tiff"} else {}
-    rw, rh, pbox, colors, subpanel, flags, ocr = _inspect_raster_optional(path)
+    rw, rh, rst, pbox, mink, colors, subpanel, sbcands, flags, ocr_ticks, ocr_tokens = _inspect_raster_optional(path)
+    eff_w = rw or w
+    eff_h = rh or h
+    if rst == "pillow_unavailable" and eff_w == 0 and eff_h == 0:
+        rst = "empty_or_corrupt"
+        flags.append("unrecognized_image_header")
     return ImageDiagnostic(
         filename=path.name,
         rel_path=rel,
         sha256=digest,
         format_name=fmt,
-        width=rw or w,
-        height=rh or h,
+        width=eff_w,
+        height=eff_h,
+        status=rst,
         plot_box_hint=pbox,
+        margin_ink=mink,
         dominant_colors=colors,
         subpanel_hint=subpanel,
         tiff_scale=tiff_scale,
-        ocr_tokens=ocr,
+        scalebar_candidates=sbcands,
+        ocr_ticks=ocr_ticks,
+        ocr_tokens=ocr_tokens,
         quality_flags=flags,
     )
 
@@ -394,10 +543,7 @@ def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
 def _fit_simple_axis(anchors: list[tuple[float, float]], scale: str) -> tuple[float, float, float]:
     """Return (slope, intercept, half_pixel_delta) mapping pixel -> linear or log10 value."""
     xs = [float(p) for p, _ in anchors]
-    if scale == "log10":
-        ys = [math.log10(float(v)) for _, v in anchors]
-    else:
-        ys = [float(v) for _, v in anchors]
+    ys = [math.log10(float(v)) for _, v in anchors] if scale == "log10" else [float(v) for _, v in anchors]
     n = len(xs)
     mx = sum(xs) / n
     my = sum(ys) / n
@@ -420,7 +566,7 @@ def digitize_series_curve(
     num_samples: int = 8,
     color_tolerance: float = 65.0,
 ) -> dict[str, Any]:
-    """Sample calibrated (x, y) data points from SVG vector paths or raster RGB curves."""
+    """Sample calibrated (x, y) data points and endpoints from SVG vector paths or raster RGB curves."""
     if not image_path.is_file():
         return {"ok": False, "error": f"Image not found: {image_path}"}
     if len(plot_box) != 4 or len(x_anchors) < 2 or len(y_anchors) < 2:
@@ -430,7 +576,7 @@ def digitize_series_curve(
     if y_scale == "log10" and any(v <= 0 for _, v in y_anchors):
         return {"ok": False, "error": "log10 y-axis requires strictly positive anchor values."}
 
-    sx, bx, dx_half = _fit_simple_axis(x_anchors, x_scale)
+    sx, bx, _ = _fit_simple_axis(x_anchors, x_scale)
     sy, by, dy_half = _fit_simple_axis(y_anchors, y_scale)
     x0, y0, x1, y1 = plot_box
     n_pts = max(2, min(int(num_samples), 40))
@@ -476,12 +622,17 @@ def digitize_series_curve(
         in_box = [(px, py) for px, py in pts if x0 <= px <= x1 and y0 <= py <= y1]
         if not in_box:
             return {"ok": False, "error": f"No SVG curve vertices matched stroke {target_hex} inside plot_box."}
-        step = max(1, len(in_box) // n_pts)
-        chosen = in_box[::step][:n_pts]
+        in_box_sorted = sorted(in_box, key=lambda pair: pair[0])
+        step = max(1, len(in_box_sorted) // n_pts)
+        chosen = in_box_sorted[::step][:n_pts]
         return {
             "ok": True,
             "mode": "svg_vector",
             "target_color": target_hex,
+            "endpoints": {
+                "start": _px_to_data(*in_box_sorted[0]),
+                "end": _px_to_data(*in_box_sorted[-1]),
+            },
             "points": [_px_to_data(px, py) for px, py in chosen],
         }
 
@@ -516,11 +667,19 @@ def digitize_series_curve(
         med_y = float(np.median(ys))
         samples.append(_px_to_data(float(x0 + cx), float(y0 + med_y)))
 
+    endpoints: dict[str, Any] = {}
+    all_ys, all_xs = np.where(mask)
+    if len(all_xs) > 0:
+        for tag, col_t in (("start", int(all_xs.min())), ("end", int(all_xs.max()))):
+            ys_e = all_ys[np.abs(all_xs - col_t) <= 1]
+            endpoints[tag] = _px_to_data(float(x0 + col_t), float(y0 + float(np.median(ys_e))))
+
     return {
         "ok": len(samples) > 0,
         "mode": "raster_rgb",
         "target_color": target_hex,
         "matched_samples": len(samples),
+        "endpoints": endpoints,
         "points": samples,
     }
 
@@ -606,6 +765,87 @@ def _extract_markdown_tables(text: str, rel_path: str, start_idx: int) -> list[T
     return tables
 
 
+def _extract_json_tables_and_text(jobj: Any, rel_path: str, start_idx: int) -> tuple[list[TableSnapshot], list[str]]:
+    """Extract tables and text blocks from list-shaped or dict-shaped JSON (e.g., material.json)."""
+    tables: list[TableSnapshot] = []
+    texts: list[str] = []
+    counter = start_idx
+
+    def _consume_record_list(recs: list[Any], suffix: str) -> None:
+        nonlocal counter
+        dicts = [r for r in recs if isinstance(r, dict) and r]
+        if not dicts:
+            return
+        hdrs = list(dict.fromkeys(str(k) for r in dicts for k in r.keys()))
+        if not (2 <= len(hdrs) <= 32):
+            return
+        rows = [["" if r.get(k) is None else str(r.get(k)) for k in hdrs] for r in dicts[:250]]
+        counter += 1
+        tables.append(
+            TableSnapshot(
+                table_id=f"T{counter:02d}",
+                source_file=f"{rel_path}{suffix}",
+                title=f"{Path(rel_path).stem}{suffix}",
+                headers=hdrs,
+                rows=rows,
+                source_format="json",
+            )
+        )
+
+    if isinstance(jobj, list):
+        _consume_record_list(jobj, "")
+    elif isinstance(jobj, dict):
+        for tkey in ("tables", "rows", "data", "records", "measurements"):
+            val = jobj.get(tkey)
+            if not isinstance(val, list) or not val:
+                continue
+            if tkey == "tables" and isinstance(val[0], dict) and isinstance(val[0].get("rows"), list):
+                for ti, tb in enumerate(val):
+                    raw_rows = tb.get("rows") or []
+                    hdr = tb.get("headers") or tb.get("header") or (raw_rows[0] if raw_rows else [])
+                    if not hdr:
+                        continue
+                    hdr_s = [str(c) for c in hdr]
+                    if raw_rows and isinstance(raw_rows[0], dict):
+                        body_rows = [["" if r.get(h) is None else str(r.get(h)) for h in hdr_s] for r in raw_rows]
+                    else:
+                        str_rows = [[str(c) for c in r] for r in raw_rows if isinstance(r, list)]
+                        body_rows = str_rows[1:] if (str_rows and str_rows[0] == hdr_s) else str_rows
+                    if body_rows:
+                        counter += 1
+                        tables.append(
+                            TableSnapshot(
+                                table_id=f"T{counter:02d}",
+                                source_file=f"{rel_path}#tables[{ti}]",
+                                title=str(tb.get("title") or tb.get("caption") or f"{Path(rel_path).stem}_table{ti + 1}"),
+                                headers=hdr_s,
+                                rows=body_rows,
+                                source_format="json",
+                                page=tb.get("page") if isinstance(tb.get("page"), int) else None,
+                            )
+                        )
+            else:
+                _consume_record_list(val, f"#{tkey}")
+
+        for skey in ("text", "content", "manuscript", "abstract", "body", "caption", "notes"):
+            sval = jobj.get(skey)
+            if isinstance(sval, str) and len(sval.strip()) >= 8:
+                texts.append(sval.strip())
+        for lkey in ("captions", "passages", "sections", "paragraphs", "figures"):
+            lval = jobj.get(lkey)
+            if isinstance(lval, list):
+                for item in lval:
+                    if isinstance(item, str) and len(item.strip()) >= 8:
+                        texts.append(item.strip())
+                    elif isinstance(item, dict):
+                        for subk in ("caption", "text", "content", "description"):
+                            sv = item.get(subk)
+                            if isinstance(sv, str) and len(sv.strip()) >= 8:
+                                prefix = f"{item.get('figure_id') or item.get('id')}: " if (item.get("figure_id") or item.get("id")) else ""
+                                texts.append(f"{prefix}{sv.strip()}")
+    return tables, texts
+
+
 def _extract_docx_content(path: Path) -> tuple[list[str], list[list[list[str]]]]:
     paragraphs: list[str] = []
     tables: list[list[list[str]]] = []
@@ -636,9 +876,13 @@ def _extract_docx_content(path: Path) -> tuple[list[str], list[list[list[str]]]]
     return paragraphs, tables
 
 
-def _extract_pdf_pages_and_tables(path: Path) -> tuple[list[tuple[int, str]], list[list[list[str]]]]:
+def _extract_pdf_pages_and_tables(path: Path) -> tuple[list[tuple[int, str]], list[tuple[int, list[list[str]]]], bool]:
+    """Return (pages, [(page_num, table_grid), ...], is_scanned_or_empty)."""
     pages: list[tuple[int, str]] = []
-    tables: list[list[list[str]]] = []
+    tables: list[tuple[int, list[list[str]]]] = []
+    if path.stat().st_size == 0:
+        return pages, tables, True
+
     try:
         import pdfplumber  # type: ignore
 
@@ -650,9 +894,10 @@ def _extract_pdf_pages_and_tables(path: Path) -> tuple[list[tuple[int, str]], li
                 for tb in page.extract_tables() or []:
                     cleaned = [[str(c or "").strip() for c in row] for row in tb if row and any(row)]
                     if len(cleaned) >= 2:
-                        tables.append(cleaned)
-        if pages:
-            return pages, tables
+                        tables.append((idx, cleaned))
+            if pages or tables:
+                total_c = sum(len(t) for _, t in pages)
+                return pages, tables, (len(pdf.pages) > 0 and total_c < 25)
     except (ImportError, Exception):
         pass
 
@@ -670,11 +915,11 @@ def _extract_pdf_pages_and_tables(path: Path) -> tuple[list[tuple[int, str]], li
                             ext = tb.extract()
                             cleaned = [[str(c or "").strip() for c in row] for row in ext if row and any(row)]
                             if len(cleaned) >= 2:
-                                tables.append(cleaned)
+                                tables.append((idx, cleaned))
                     except Exception:
                         pass
-        if pages:
-            return pages, tables
+            total_c = sum(len(t) for _, t in pages)
+            return pages, tables, (len(doc) > 0 and total_c < 25)
     except (ImportError, Exception):
         pass
 
@@ -686,36 +931,78 @@ def _extract_pdf_pages_and_tables(path: Path) -> tuple[list[tuple[int, str]], li
             txt = (page.extract_text() or "").strip()
             if txt:
                 pages.append((idx, txt))
+        if pages:
+            total_c = sum(len(t) for _, t in pages)
+            return pages, tables, (len(reader.pages) > 0 and total_c < 25)
     except (ImportError, Exception):
         pass
 
-    return pages, tables
+    if shutil.which("pdftotext"):
+        try:
+            proc = subprocess.run(
+                ["pdftotext", str(path), "-"],
+                capture_output=True,
+                text=True,
+                timeout=18,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                for idx, chunk in enumerate(proc.stdout.split("\x0c"), start=1):
+                    if chunk.strip():
+                        pages.append((idx, chunk.strip()))
+                return pages, tables, False
+        except Exception:
+            pass
+
+    try:
+        raw_s = path.read_bytes().decode("latin-1", errors="ignore")
+        tj_chunks = re.findall(r"\(([^()\\]{4,240})\)\s*Tj", raw_s)
+        if tj_chunks:
+            pages.append((1, " ".join(tj_chunks)))
+            return pages, tables, False
+    except Exception:
+        pass
+
+    return pages, tables, True
 
 
 def harvest_corpus_inventory(input_dir: Path, case_path: Path | None = None) -> dict[str, Any]:
     """Scan an input directory and return complete structured inventory without mutating inputs."""
     resolved_case = case_path if (case_path and case_path.is_file()) else (input_dir / "case.json")
-    case_meta: dict[str, Any] = {}
+    raw_meta: dict[str, Any] = {}
     case_error = ""
     if resolved_case.is_file():
         try:
             loaded = json.loads(resolved_case.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
-                case_meta = loaded
+                raw_meta = loaded
             else:
                 case_error = "case.json root is not a JSON object."
         except Exception as exc:
             case_error = f"Invalid case.json: {exc}"
     else:
         case_error = f"case.json not found at {resolved_case}"
+    case_meta = normalize_case_meta(raw_meta)
 
     task_md = ""
     if input_dir.is_dir() and (input_dir / "task.md").is_file():
         task_md = (input_dir / "task.md").read_text(encoding="utf-8", errors="replace").strip()
 
+    target_fields: list[Any] = []
+    if input_dir.is_dir() and (input_dir / "target-fields.json").is_file():
+        try:
+            tf_raw = json.loads((input_dir / "target-fields.json").read_text(encoding="utf-8"))
+            if isinstance(tf_raw, list):
+                target_fields = tf_raw
+            elif isinstance(tf_raw, dict):
+                target_fields = tf_raw.get("fields") or tf_raw.get("target_fields") or [tf_raw]
+        except Exception:
+            pass
+
     images: list[ImageDiagnostic] = []
     tables: list[TableSnapshot] = []
     passages: list[PassageAnchor] = []
+    scanned_pdfs: list[str] = []
     file_manifest: list[str] = []
 
     p_counter = 0
@@ -725,11 +1012,10 @@ def harvest_corpus_inventory(input_dir: Path, case_path: Path | None = None) -> 
         blocks = [blk.strip() for blk in re.split(r"\n\s*\n+", text_blob) if blk.strip()]
         for bi, blk in enumerate(blocks, start=1):
             lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
-            # Skip raw Markdown table blocks from narrative passages; keep table rows in tables[]
             if len(lines) >= 2 and all("|" in ln for ln in lines[:2]) and "-" in lines[1]:
                 continue
             compact = " ".join(lines)
-            if len(compact) < 4:
+            if len(compact) < 4 or _SECRET_LINE_RE.search(compact):
                 continue
             p_counter += 1
             passages.append(
@@ -816,10 +1102,12 @@ def harvest_corpus_inventory(input_dir: Path, case_path: Path | None = None) -> 
                 continue
 
             if ext == ".pdf":
-                p_pages, p_tables = _extract_pdf_pages_and_tables(fp)
+                p_pages, p_tables, is_scanned = _extract_pdf_pages_and_tables(fp)
+                if is_scanned:
+                    scanned_pdfs.append(rel)
                 for pg_no, pg_txt in p_pages:
                     _add_passages(rel, f"{fp.name}#p{pg_no}", pg_txt)
-                for ti, grid in enumerate(p_tables, start=1):
+                for ti, (pg_no, grid) in enumerate(p_tables, start=1):
                     tables.append(
                         TableSnapshot(
                             table_id=f"T{len(tables) + 1:02d}",
@@ -828,31 +1116,24 @@ def harvest_corpus_inventory(input_dir: Path, case_path: Path | None = None) -> 
                             headers=grid[0],
                             rows=grid[1:],
                             source_format="pdf",
+                            page=pg_no,
                         )
                     )
                 continue
 
-            if ext == ".json" and fp.resolve() != resolved_case.resolve():
+            if ext == ".json" and fp.resolve() != resolved_case.resolve() and fp.name.lower() != "target-fields.json":
                 try:
                     jobj = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
-                    if isinstance(jobj, list) and jobj and all(isinstance(r, dict) for r in jobj):
-                        hdrs = list(dict.fromkeys(k for r in jobj for k in r.keys()))
-                        rows = [[str(r.get(k, "")) for k in hdrs] for r in jobj]
-                        tables.append(
-                            TableSnapshot(
-                                table_id=f"T{len(tables) + 1:02d}",
-                                source_file=rel,
-                                title=fp.stem,
-                                headers=hdrs,
-                                rows=rows,
-                                source_format="json",
-                            )
-                        )
+                    j_tables, j_texts = _extract_json_tables_and_text(jobj, rel, len(tables))
+                    tables.extend(j_tables)
+                    if j_texts:
+                        _add_passages(rel, fp.name, "\n\n".join(j_texts))
                 except Exception:
                     pass
 
     # Detect cited figures, scale bars, and error-bar semantics from passages
     cited_figs: dict[str, dict[str, Any]] = {}
+    cited_order: list[str] = []
     caption_scale_bars: list[ScaleBarRecord] = []
     error_bar_cues: list[dict[str, Any]] = []
 
@@ -866,6 +1147,8 @@ def harvest_corpus_inventory(input_dir: Path, case_path: Path | None = None) -> 
             fig_label = f"Figure {num.upper()}"
             fkey = normalize_figure_id(fig_label)
             local_figs.append(fig_label)
+            if fkey not in cited_figs:
+                cited_order.append(fkey)
             entry = cited_figs.setdefault(
                 fkey,
                 {"figure_id": fig_label, "mentions": [], "sample_n": None, "error_bar_cue": None},
@@ -893,10 +1176,7 @@ def harvest_corpus_inventory(input_dir: Path, case_path: Path | None = None) -> 
         if _ERRBAR_CUE_RE.search(pa.text):
             parsed_eb = parse_error_bar_type(pa.text)
             explicit_unspec = bool(_ERRBAR_UNSPEC_RE.search(pa.text))
-            if explicit_unspec:
-                eb_kind = "unspecified"
-            else:
-                eb_kind = parsed_eb.value
+            eb_kind = "unspecified" if explicit_unspec else parsed_eb.value
             nm = _SAMPLE_N_RE.search(pa.text)
             n_val: int | None = None
             if nm:
@@ -916,18 +1196,35 @@ def harvest_corpus_inventory(input_dir: Path, case_path: Path | None = None) -> 
                 if n_val is not None:
                     cited_figs[fkey]["sample_n"] = n_val
 
-    # Map supplied image files to figure keys
+    # Map valid supplied image files to figure keys
+    valid_images = [im for im in images if im.status != "empty_or_corrupt"]
     supplied_fig_keys: set[str] = set()
-    for img in images:
+    for img in valid_images:
         fk = normalize_figure_id(img.filename)
         if fk.startswith("fig"):
             supplied_fig_keys.add(fk)
 
+    # Single unnumbered valid image maps cleanly to earliest cited figure
+    if len(valid_images) == 1 and not supplied_fig_keys and cited_order:
+        supplied_fig_keys.add(cited_order[0])
+
+    # Bind paragraph-only unspecified error-bar cues to the sole supplied figure if unambiguous
+    if len(supplied_fig_keys) == 1:
+        sole_fkey = next(iter(supplied_fig_keys))
+        sole_label = cited_figs[sole_fkey]["figure_id"] if sole_fkey in cited_figs else f"Figure {sole_fkey[3:].upper()}"
+        for cue in error_bar_cues:
+            if cue.get("figure_id") == "Figure (unspecified)":
+                cue["figure_id"] = sole_label
+                if sole_fkey in cited_figs:
+                    cited_figs[sole_fkey]["error_bar_cue"] = cue["error_bar_definition"]
+                    if cue.get("sample_size_n") is not None and cited_figs[sole_fkey].get("sample_n") is None:
+                        cited_figs[sole_fkey]["sample_n"] = cue["sample_size_n"]
+
     # Organizer v2 missing-pixel gap detection: cited figures without a supplied pixel image
     missing_pixel_gaps: list[dict[str, Any]] = []
-    for fkey, info in sorted(cited_figs.items()):
-        has_match = (fkey in supplied_fig_keys) or (len(images) == 1 and len(cited_figs) == 1 and not supplied_fig_keys)
-        if not has_match:
+    for fkey in cited_order:
+        info = cited_figs[fkey]
+        if fkey not in supplied_fig_keys:
             missing_pixel_gaps.append(
                 {
                     "figure_id": info["figure_id"],
@@ -937,8 +1234,7 @@ def harvest_corpus_inventory(input_dir: Path, case_path: Path | None = None) -> 
                 }
             )
 
-    # Reconcile scale bars against supplied images (e.g., if TIFF supplied for that figure)
-    img_by_key = {normalize_figure_id(im.filename): im for im in images}
+    img_by_key = {normalize_figure_id(im.filename): im for im in valid_images}
     for sb in caption_scale_bars:
         fk = normalize_figure_id(sb.figure_id)
         matched_img = img_by_key.get(fk)
@@ -953,11 +1249,14 @@ def harvest_corpus_inventory(input_dir: Path, case_path: Path | None = None) -> 
         "case_error": case_error,
         "case_meta": case_meta,
         "task_md": task_md,
+        "target_fields": target_fields,
         "capabilities": probe_capabilities(),
         "file_manifest": file_manifest,
         "images": [im.to_dict() for im in images],
+        "supplied_figure_keys": sorted(supplied_fig_keys),
         "tables": [tb.to_dict() for tb in tables],
         "passages": [pa.to_dict() for pa in passages],
+        "scanned_pdfs": scanned_pdfs,
         "caption_scale_bars": [sb.to_dict() for sb in caption_scale_bars],
         "error_bar_cues": error_bar_cues,
         "missing_pixel_figure_gaps": missing_pixel_gaps,
